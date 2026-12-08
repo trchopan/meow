@@ -35,9 +35,8 @@ pub(crate) fn print_status_response(message: &str, status: Option<&StatusPayload
             .attached
             .iter()
             .map(|side| {
-                let side_name = format!("{side:?}").to_lowercase();
                 let path = status.paths.get(side).unwrap_or(&ConnectionPath::Unknown);
-                format!("{side_name}={path}")
+                format!("{side}={path}")
             })
             .collect::<Vec<_>>();
         if paths.is_empty() {
@@ -73,7 +72,7 @@ fn format_attached_sides(attached: &[Side]) -> String {
     } else {
         attached
             .iter()
-            .map(|s| format!("{s:?}").to_lowercase())
+            .map(|s| s.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     }

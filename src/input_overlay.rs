@@ -3,9 +3,7 @@ use std::io::Write;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 use anyhow::Result;
-#[cfg(test)]
-use rdev::EventType;
-use rdev::{Button, Key};
+use rdev::Button;
 
 use crate::cli::{OverlayPosition, OverlayUiArgs};
 use crate::protocol::{KeyAction, ModifierFlags, WireEvent};
@@ -22,12 +20,7 @@ pub(crate) struct InputOverlay {
 impl InputOverlay {
     pub(crate) fn start(enabled: bool, position: OverlayPosition, idle_ms: u64) -> Self {
         if !enabled {
-            return Self {
-                enabled: false,
-                state: OverlayState::default(),
-                child: None,
-                stdin: None,
-            };
+            return Self::disabled();
         }
 
         let mut command = match std::env::current_exe() {
@@ -41,7 +34,7 @@ impl InputOverlay {
         command
             .arg("overlay-ui")
             .arg("--position")
-            .arg(overlay_position_value(position))
+            .arg(position.as_str())
             .arg("--idle-ms")
             .arg(idle_ms.to_string())
             .stdin(Stdio::piped())
@@ -128,36 +121,11 @@ impl Drop for InputOverlay {
 #[derive(Default)]
 struct OverlayState {
     pressed_buttons: HashSet<Button>,
-    pressed_modifier_keys: HashSet<Key>,
-    pressed_keys: HashSet<Key>,
     semantic_keys: HashMap<String, String>,
-    semantic_modifiers: Option<ModifierFlags>,
+    semantic_modifiers: ModifierFlags,
 }
 
 impl OverlayState {
-    #[cfg(test)]
-    fn apply_event(&mut self, event: &EventType) -> bool {
-        match event {
-            EventType::ButtonPress(button) => self.pressed_buttons.insert(*button),
-            EventType::ButtonRelease(button) => self.pressed_buttons.remove(button),
-            EventType::KeyPress(key) => {
-                if is_modifier_key(*key) {
-                    self.pressed_modifier_keys.insert(*key)
-                } else {
-                    self.pressed_keys.insert(*key)
-                }
-            }
-            EventType::KeyRelease(key) => {
-                if is_modifier_key(*key) {
-                    self.pressed_modifier_keys.remove(key)
-                } else {
-                    self.pressed_keys.remove(key)
-                }
-            }
-            _ => false,
-        }
-    }
-
     fn apply_wire_event(&mut self, event: &WireEvent) -> bool {
         match event {
             WireEvent::Key {
@@ -165,7 +133,11 @@ impl OverlayState {
                 key,
                 modifiers,
             } => {
-                self.semantic_modifiers = Some(modifiers.clone());
+                let modifiers_changed = &self.semantic_modifiers != modifiers;
+                self.semantic_modifiers = modifiers.clone();
+                if is_modifier_logical_label(&key.logical) {
+                    return modifiers_changed;
+                }
                 let identity = wire_key_identity(key.physical_code, &key.logical);
                 match action {
                     KeyAction::Down | KeyAction::Repeat => {
@@ -173,13 +145,10 @@ impl OverlayState {
                             .insert(identity, display_key_label(&key.logical));
                         true
                     }
-                    KeyAction::Up => self.semantic_keys.remove(&identity).is_some(),
+                    KeyAction::Up => {
+                        self.semantic_keys.remove(&identity).is_some() || modifiers_changed
+                    }
                 }
-            }
-            WireEvent::ModifierChanged { modifiers } => {
-                let changed = self.semantic_modifiers.as_ref() != Some(modifiers);
-                self.semantic_modifiers = Some(modifiers.clone());
-                changed
             }
             WireEvent::MouseButton { button, pressed } => {
                 let button = match *button {
@@ -194,21 +163,17 @@ impl OverlayState {
                     self.pressed_buttons.remove(&button)
                 }
             }
-            WireEvent::RelativeMotion { .. } | WireEvent::Wheel { .. } => false,
+            WireEvent::Wheel { .. } => false,
         }
     }
 
     fn clear(&mut self) -> bool {
         let changed = !(self.pressed_buttons.is_empty()
-            && self.pressed_modifier_keys.is_empty()
-            && self.pressed_keys.is_empty()
             && self.semantic_keys.is_empty()
-            && self.semantic_modifiers.is_none());
+            && self.semantic_modifiers == ModifierFlags::default());
         self.pressed_buttons.clear();
-        self.pressed_modifier_keys.clear();
-        self.pressed_keys.clear();
         self.semantic_keys.clear();
-        self.semantic_modifiers = None;
+        self.semantic_modifiers = ModifierFlags::default();
         changed
     }
 
@@ -227,12 +192,7 @@ impl OverlayState {
             chip(self.shift_down(), "SHIFT")
         );
 
-        let mut labels = self
-            .pressed_keys
-            .iter()
-            .filter_map(|key| non_modifier_key_label(*key))
-            .collect::<Vec<_>>();
-        labels.extend(self.semantic_keys.values().cloned());
+        let mut labels = self.semantic_keys.values().cloned().collect::<Vec<_>>();
         labels.sort_unstable();
 
         let keys = if labels.is_empty() {
@@ -256,35 +216,19 @@ impl OverlayState {
     }
 
     fn shift_down(&self) -> bool {
-        if let Some(modifiers) = &self.semantic_modifiers {
-            return modifiers.left_shift || modifiers.right_shift;
-        }
-        self.pressed_modifier_keys.contains(&Key::ShiftLeft)
-            || self.pressed_modifier_keys.contains(&Key::ShiftRight)
+        self.semantic_modifiers.left_shift || self.semantic_modifiers.right_shift
     }
 
     fn ctrl_down(&self) -> bool {
-        if let Some(modifiers) = &self.semantic_modifiers {
-            return modifiers.left_control || modifiers.right_control;
-        }
-        self.pressed_modifier_keys.contains(&Key::ControlLeft)
-            || self.pressed_modifier_keys.contains(&Key::ControlRight)
+        self.semantic_modifiers.left_control || self.semantic_modifiers.right_control
     }
 
     fn alt_down(&self) -> bool {
-        if let Some(modifiers) = &self.semantic_modifiers {
-            return modifiers.left_alt || modifiers.right_alt;
-        }
-        self.pressed_modifier_keys.contains(&Key::Alt)
-            || self.pressed_modifier_keys.contains(&Key::AltGr)
+        self.semantic_modifiers.left_alt || self.semantic_modifiers.right_alt
     }
 
     fn meta_down(&self) -> bool {
-        if let Some(modifiers) = &self.semantic_modifiers {
-            return modifiers.left_meta || modifiers.right_meta;
-        }
-        self.pressed_modifier_keys.contains(&Key::MetaLeft)
-            || self.pressed_modifier_keys.contains(&Key::MetaRight)
+        self.semantic_modifiers.left_meta || self.semantic_modifiers.right_meta
     }
 }
 
@@ -294,8 +238,33 @@ fn wire_key_identity(physical_code: Option<u16>, logical: &str) -> String {
         .unwrap_or_else(|| format!("logical:{logical}"))
 }
 
+fn is_modifier_logical_label(logical: &str) -> bool {
+    let logical = logical.strip_prefix("Key::").unwrap_or(logical);
+    matches!(
+        logical,
+        "ShiftLeft"
+            | "ShiftRight"
+            | "ControlLeft"
+            | "ControlRight"
+            | "Alt"
+            | "AltGr"
+            | "MetaLeft"
+            | "MetaRight"
+    )
+}
+
 fn display_key_label(logical: &str) -> String {
     let logical = logical.strip_prefix("Key::").unwrap_or(logical);
+    if let Some(letter) = logical.strip_prefix("Key")
+        && letter.len() == 1
+    {
+        return letter.to_ascii_uppercase();
+    }
+    if let Some(number) = logical.strip_prefix("Num")
+        && number.len() == 1
+    {
+        return number.to_string();
+    }
     match logical {
         "Return" => "ENTER".to_string(),
         "Space" => "SPACE".to_string(),
@@ -303,6 +272,10 @@ fn display_key_label(logical: &str) -> String {
         "Escape" => "ESC".to_string(),
         "Backspace" => "BACKSPACE".to_string(),
         "Delete" => "DELETE".to_string(),
+        "UpArrow" => "UP".to_string(),
+        "DownArrow" => "DOWN".to_string(),
+        "LeftArrow" => "LEFT".to_string(),
+        "RightArrow" => "RIGHT".to_string(),
         _ => logical.to_ascii_uppercase(),
     }
 }
@@ -312,64 +285,6 @@ fn chip(active: bool, label: &str) -> String {
         format!("[{label}]")
     } else {
         format!(" {label} ")
-    }
-}
-
-fn overlay_position_value(position: OverlayPosition) -> &'static str {
-    match position {
-        OverlayPosition::TopRight => "top-right",
-        OverlayPosition::TopLeft => "top-left",
-        OverlayPosition::BottomRight => "bottom-right",
-        OverlayPosition::BottomLeft => "bottom-left",
-    }
-}
-
-fn is_modifier_key(key: Key) -> bool {
-    matches!(
-        key,
-        Key::ShiftLeft
-            | Key::ShiftRight
-            | Key::ControlLeft
-            | Key::ControlRight
-            | Key::Alt
-            | Key::AltGr
-            | Key::MetaLeft
-            | Key::MetaRight
-    )
-}
-
-fn non_modifier_key_label(key: Key) -> Option<String> {
-    if is_modifier_key(key) {
-        return None;
-    }
-
-    let raw = format!("{:?}", key);
-    if raw.starts_with("Unknown(") {
-        return None;
-    }
-    if let Some(letter) = raw.strip_prefix("Key")
-        && letter.len() == 1
-    {
-        return Some(letter.to_string());
-    }
-    if let Some(number) = raw.strip_prefix("Num")
-        && number.len() == 1
-    {
-        return Some(number.to_string());
-    }
-
-    match raw.as_str() {
-        "Space" => Some("SPACE".to_string()),
-        "Return" => Some("ENTER".to_string()),
-        "Tab" => Some("TAB".to_string()),
-        "Escape" => Some("ESC".to_string()),
-        "Backspace" => Some("BACKSPACE".to_string()),
-        "Delete" => Some("DELETE".to_string()),
-        "UpArrow" => Some("UP".to_string()),
-        "DownArrow" => Some("DOWN".to_string()),
-        "LeftArrow" => Some("LEFT".to_string()),
-        "RightArrow" => Some("RIGHT".to_string()),
-        other => Some(other.to_ascii_uppercase()),
     }
 }
 
@@ -584,13 +499,26 @@ pub(crate) fn run_overlay_ui(args: OverlayUiArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::WireKey;
 
     #[test]
     fn overlay_state_render_shows_pressed_inputs() {
         let mut state = OverlayState::default();
-        assert!(state.apply_event(&EventType::ButtonPress(Button::Left)));
-        assert!(state.apply_event(&EventType::KeyPress(Key::MetaLeft)));
-        assert!(state.apply_event(&EventType::KeyPress(Key::KeyV)));
+        assert!(state.apply_wire_event(&WireEvent::MouseButton {
+            button: 1,
+            pressed: true,
+        }));
+        assert!(state.apply_wire_event(&WireEvent::Key {
+            action: KeyAction::Down,
+            key: WireKey {
+                physical_code: Some(9),
+                logical: "KeyV".to_string(),
+            },
+            modifiers: ModifierFlags {
+                left_meta: true,
+                ..ModifierFlags::default()
+            },
+        }));
 
         let rendered = state.render_text(6);
         assert!(rendered.contains("[LMB]"));
@@ -601,16 +529,23 @@ mod tests {
     #[test]
     fn overlay_state_render_caps_visible_keys() {
         let mut state = OverlayState::default();
-        for key in [
-            Key::KeyA,
-            Key::KeyB,
-            Key::KeyC,
-            Key::KeyD,
-            Key::KeyE,
-            Key::KeyF,
-            Key::KeyG,
+        for (code, logical) in [
+            (0, "KeyA"),
+            (11, "KeyB"),
+            (8, "KeyC"),
+            (2, "KeyD"),
+            (14, "KeyE"),
+            (3, "KeyF"),
+            (5, "KeyG"),
         ] {
-            assert!(state.apply_event(&EventType::KeyPress(key)));
+            assert!(state.apply_wire_event(&WireEvent::Key {
+                action: KeyAction::Down,
+                key: WireKey {
+                    physical_code: Some(code),
+                    logical: logical.to_string(),
+                },
+                modifiers: ModifierFlags::default(),
+            }));
         }
         let rendered = state.render_text(3);
         assert!(rendered.contains("[+4]"));
@@ -619,9 +554,21 @@ mod tests {
     #[test]
     fn overlay_state_clear_resets_all_inputs() {
         let mut state = OverlayState::default();
-        assert!(state.apply_event(&EventType::ButtonPress(Button::Right)));
-        assert!(state.apply_event(&EventType::KeyPress(Key::ControlLeft)));
-        assert!(state.apply_event(&EventType::KeyPress(Key::KeyX)));
+        assert!(state.apply_wire_event(&WireEvent::MouseButton {
+            button: 3,
+            pressed: true,
+        }));
+        assert!(state.apply_wire_event(&WireEvent::Key {
+            action: KeyAction::Down,
+            key: WireKey {
+                physical_code: Some(7),
+                logical: "KeyX".to_string(),
+            },
+            modifiers: ModifierFlags {
+                left_control: true,
+                ..ModifierFlags::default()
+            },
+        }));
 
         assert!(state.clear());
         assert!(!state.clear());
@@ -641,11 +588,11 @@ mod tests {
         };
         assert!(state.apply_wire_event(&WireEvent::Key {
             action: KeyAction::Down,
-            key: crate::protocol::WireKey {
+            key: WireKey {
                 physical_code: Some(0),
                 logical: "a".to_string(),
             },
-            modifiers: modifiers.clone(),
+            modifiers,
         }));
 
         let rendered = state.render_text(6);
@@ -654,7 +601,7 @@ mod tests {
 
         assert!(state.apply_wire_event(&WireEvent::Key {
             action: KeyAction::Up,
-            key: crate::protocol::WireKey {
+            key: WireKey {
                 physical_code: Some(0),
                 logical: "KeyA".to_string(),
             },

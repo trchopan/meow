@@ -26,7 +26,7 @@ mod imp {
         Ok(EventType::MouseMove { x, y })
     }
 
-    pub(crate) fn inject_event(event: &EventType) -> Result<()> {
+    pub(crate) fn inject_prepared_event(event: &EventType) -> Result<()> {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .map_err(|_| anyhow!("failed to create macOS HID event source"))?;
 
@@ -72,16 +72,12 @@ mod imp {
         Ok(())
     }
 
-    pub(crate) fn inject_prepared_event(event: &EventType) -> Result<()> {
-        inject_event(event)
-    }
-
     pub(crate) fn cancel_input_composition() -> Result<()> {
         if !crate::macos_keyboard::current_input_source_is_non_english() {
             return Ok(());
         }
-        inject_event(&EventType::KeyPress(Key::Escape))?;
-        inject_event(&EventType::KeyRelease(Key::Escape))
+        inject_prepared_event(&EventType::KeyPress(Key::Escape))?;
+        inject_prepared_event(&EventType::KeyRelease(Key::Escape))
     }
 
     pub(crate) fn keycode_for_key(key: Key) -> Option<u16> {
@@ -109,18 +105,9 @@ mod imp {
             left_meta: true,
             ..ModifierFlags::default()
         };
-        inject_key_with_modifiers(
-            keycode(Key::KeyV).ok_or_else(|| anyhow!("missing V keycode"))?,
-            true,
-            false,
-            &modifiers,
-        )?;
-        inject_key_with_modifiers(
-            keycode(Key::KeyV).ok_or_else(|| anyhow!("missing V keycode"))?,
-            false,
-            false,
-            &modifiers,
-        )
+        let v_code = keycode(Key::KeyV).ok_or_else(|| anyhow!("missing V keycode"))?;
+        inject_key_with_modifiers(v_code, true, false, &modifiers)?;
+        inject_key_with_modifiers(v_code, false, false, &modifiers)
     }
 
     pub(crate) fn inject_relative_move_with_button(
@@ -128,10 +115,10 @@ mod imp {
         dy: i32,
         button: Option<Button>,
     ) -> Result<()> {
-        let location = current_location()?;
+        let (loc_x, loc_y) = pointer_location()?;
         let layout = display_layout()?;
         let (target_x, target_y, actual_dx, actual_dy) = layout
-            .clamp_pointer_move(location.x, location.y, dx, dy)
+            .clamp_pointer_move(loc_x, loc_y, dx, dy)
             .ok_or_else(|| anyhow!("macOS display layout is empty"))?;
         let event_type = match button {
             Some(Button::Left) => CGEventType::LeftMouseDragged,
@@ -159,19 +146,11 @@ mod imp {
         Ok(())
     }
 
-    fn current_location() -> Result<CGPoint> {
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            .map_err(|_| anyhow!("failed to create macOS HID event source"))?;
-        Ok(CGEvent::new(source)
-            .map_err(|_| anyhow!("failed to read current macOS pointer location"))?
-            .location())
-    }
-
     fn bounded_pointer_location() -> Result<CGPoint> {
-        let location = current_location()?;
+        let (loc_x, loc_y) = pointer_location()?;
         let layout = display_layout()?;
         let (x, y) = layout
-            .clamp_absolute_point(location.x, location.y, location.x, location.y)
+            .clamp_absolute_point(loc_x, loc_y, loc_x, loc_y)
             .ok_or_else(|| anyhow!("macOS display layout is empty"))?;
         Ok(CGPoint::new(x, y))
     }
@@ -347,18 +326,14 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub(crate) fn inject_event(_event: &EventType) -> Result<()> {
+    pub(crate) fn inject_prepared_event(_event: &EventType) -> Result<()> {
         Err(anyhow!(
             "native macOS injection is unavailable on this platform"
         ))
     }
 
-    pub(crate) fn inject_prepared_event(event: &EventType) -> Result<()> {
-        inject_event(event)
-    }
-
     pub(crate) fn prepare_event_for_injection(event: &EventType) -> Result<EventType> {
-        Ok(event.clone())
+        Ok(*event)
     }
 
     pub(crate) fn cancel_input_composition() -> Result<()> {
@@ -397,7 +372,7 @@ mod imp {
 
 pub(crate) fn inject_event(event: &EventType) -> Result<()> {
     let prepared = imp::prepare_event_for_injection(event)?;
-    imp::inject_event(&prepared)
+    imp::inject_prepared_event(&prepared)
 }
 
 pub(crate) fn inject_prepared_event(event: &EventType) -> Result<()> {

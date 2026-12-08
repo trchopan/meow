@@ -16,10 +16,9 @@ use tracing::{info, warn};
 use crate::{
     display::{DisplayGeometry, display_layout},
     host_mouse,
-    model::{
-        ActiveTarget, CapturedEvent, CapturedInput, PendingClipboardRequest, RuntimeStats,
-        ScreenEdge, Side, TARGET_TRANSITION_LOCK,
-    },
+    ipc::{apply_target_change, force_local_if_remote},
+    model::{ActiveTarget, CapturedEvent, CapturedInput, HostState, ScreenEdge},
+    state::ShortcutChords,
 };
 
 pub(crate) const DEFAULT_DETACH_KEY: &str = "ctrl+alt+cmd+u";
@@ -58,39 +57,13 @@ impl HostEdgeConfig {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_input_grab(
     tx: mpsc::Sender<CapturedInput>,
-    runtime_stats: Arc<RuntimeStats>,
-    active_target: Arc<AtomicU8>,
-    target_epoch: Arc<AtomicU64>,
-    pointer_lock_active: Arc<AtomicBool>,
-    pointer_tap_healthy: Arc<AtomicBool>,
-    pointer_hidden: Arc<AtomicBool>,
-    pinned_pointer_pos: Arc<Mutex<Option<(f64, f64)>>>,
-    pending_release_sides: Arc<AtomicU8>,
-    pending_clipboard_request: Arc<Mutex<Option<PendingClipboardRequest>>>,
     directional_switch_tx: mpsc::UnboundedSender<ActiveTarget>,
-    detach_chord: DetachChord,
-    paste_chord: DetachChord,
-    copy_file_chord: DetachChord,
-    up_chord: DetachChord,
-    down_chord: DetachChord,
-    left_chord: DetachChord,
-    right_chord: DetachChord,
+    state: HostState,
+    chords: ShortcutChords,
     edge_config: HostEdgeConfig,
 ) -> Result<()> {
-    let send_ctx = CaptureSendContext {
-        runtime_stats: runtime_stats.clone(),
-        active_target: active_target.clone(),
-        target_epoch: target_epoch.clone(),
-        pointer_lock_active: pointer_lock_active.clone(),
-        pointer_hidden: pointer_hidden.clone(),
-        pinned_pointer_pos: pinned_pointer_pos.clone(),
-        pending_release_sides: pending_release_sides.clone(),
-        pending_clipboard_request: pending_clipboard_request.clone(),
-    };
-
     let pressed_keys: Arc<Mutex<HashSet<Key>>> = Arc::new(Mutex::new(HashSet::new()));
     let last_mouse_pos: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
     let mouse_position_generation = Arc::new(AtomicU64::new(0));
@@ -100,9 +73,8 @@ pub(crate) fn run_input_grab(
     let timer_last_mouse_pos = last_mouse_pos.clone();
     let timer_position_generation = mouse_position_generation.clone();
     let timer_edge_zone = local_edge_zone.clone();
-    let timer_active_target = active_target.clone();
+    let timer_state = state.clone();
     let timer_tx = tx.clone();
-    let timer_send_ctx = send_ctx.clone();
     let timer_stop = stop_edge_timer.clone();
     let edge_timer = std::thread::spawn(move || {
         let mut previous_target = ActiveTarget::Local;
@@ -110,7 +82,7 @@ pub(crate) fn run_input_grab(
         while !timer_stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
 
-            let target = ActiveTarget::from_u8(timer_active_target.load(Ordering::Relaxed));
+            let target = ActiveTarget::from_u8(timer_state.active_target.load(Ordering::Relaxed));
             let generation = timer_position_generation.load(Ordering::Relaxed);
             let position = *timer_last_mouse_pos
                 .lock()
@@ -124,7 +96,7 @@ pub(crate) fn run_input_grab(
                 continue;
             }
             if previous_target != ActiveTarget::Local {
-                edge_zone.disarm(previous_target.to_side().map(edge_for_side));
+                edge_zone.disarm(previous_target.to_side().map(ScreenEdge::from));
                 previous_target = ActiveTarget::Local;
                 last_generation = generation;
                 continue;
@@ -155,7 +127,7 @@ pub(crate) fn run_input_grab(
             };
             try_send_host_edge(
                 &timer_tx,
-                &timer_send_ctx,
+                &timer_state,
                 &mut edge_zone,
                 edge,
                 Instant::now(),
@@ -165,12 +137,11 @@ pub(crate) fn run_input_grab(
     });
 
     let callback_previous_target = Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8()));
-    let clipboard_key_active = Arc::new(AtomicBool::new(false));
-    let callback_clipboard_key_active = clipboard_key_active.clone();
-    let directional_key_active = Arc::new(Mutex::new(HashSet::new()));
-    let callback_directional_key_active = directional_key_active.clone();
+    let callback_clipboard_key_active = Arc::new(AtomicBool::new(false));
+    let callback_directional_key_active = Arc::new(Mutex::new(HashSet::new()));
     let callback = move |event: rdev::Event| -> Option<rdev::Event> {
-        runtime_stats
+        state
+            .runtime_stats
             .captured_events
             .fetch_add(1, Ordering::Relaxed);
         {
@@ -186,12 +157,12 @@ pub(crate) fn run_input_grab(
             }
         }
 
-        let target = ActiveTarget::from_u8(active_target.load(Ordering::Relaxed));
+        let target = ActiveTarget::from_u8(state.active_target.load(Ordering::Relaxed));
         let previous_target =
             ActiveTarget::from_u8(callback_previous_target.load(Ordering::Relaxed));
         if target == ActiveTarget::Local && previous_target != ActiveTarget::Local {
             let mut edge_zone = local_edge_zone.lock().expect("local edge mutex poisoned");
-            edge_zone.disarm(previous_target.to_side().map(edge_for_side));
+            edge_zone.disarm(previous_target.to_side().map(ScreenEdge::from));
         }
         callback_previous_target.store(target.to_u8(), Ordering::Relaxed);
 
@@ -204,58 +175,40 @@ pub(crate) fn run_input_grab(
             (ctrl, alt, meta, shift)
         };
 
-        if matches!(event.event_type, EventType::KeyPress(key) if key == detach_chord.key)
-            && (!detach_chord.ctrl || is_ctrl_down)
-            && (!detach_chord.alt || is_alt_down)
-            && (!detach_chord.meta || is_meta_down)
-            && (!detach_chord.shift || is_shift_down)
+        if let EventType::KeyPress(key) = event.event_type
+            && chord_matches_key(
+                &chords.detach,
+                key,
+                is_ctrl_down,
+                is_alt_down,
+                is_meta_down,
+                is_shift_down,
+            )
         {
-            let _transition_guard = TARGET_TRANSITION_LOCK
-                .lock()
-                .expect("target transition mutex poisoned");
-            let previous_target = target;
-            active_target.store(ActiveTarget::Local.to_u8(), Ordering::Relaxed);
-            target_epoch.fetch_add(1, Ordering::AcqRel);
-            pending_clipboard_request
-                .lock()
-                .expect("clipboard request mutex poisoned")
-                .take();
-            if let Some(side) = previous_target.to_side() {
-                pending_release_sides.fetch_or(side.release_bit(), Ordering::AcqRel);
-            }
-            pointer_lock_active.store(false, Ordering::Relaxed);
-            if let Err(err) = host_mouse::set_pointer_dissociation(false) {
-                warn!("failed to disable pointer dissociation after detach chord: {err:#}");
-            }
-            let was_hidden = pointer_hidden.swap(false, Ordering::Relaxed);
-            if was_hidden && let Err(err) = host_mouse::set_pointer_visible(true) {
-                warn!("failed to show pointer after detach chord: {err:#}");
-                pointer_hidden.store(true, Ordering::Relaxed);
-            }
-            {
-                let mut pinned = pinned_pointer_pos
-                    .lock()
-                    .expect("pinned pointer mutex poisoned");
-                *pinned = None;
-            }
+            apply_target_change(&state, ActiveTarget::Local, "detach chord");
             info!(
                 "escape chord {} detected in-grab; switched target from {} to local",
-                detach_chord.config_value, previous_target
+                chords.detach.config_value, target
             );
             return None;
         }
 
         if cfg!(target_os = "macos") {
-            let clipboard_modifiers_match = (!paste_chord.ctrl || is_ctrl_down)
-                && (!paste_chord.alt || is_alt_down)
-                && (!paste_chord.meta || is_meta_down)
-                && (!paste_chord.shift || is_shift_down);
             match event.event_type {
-                EventType::KeyPress(key) if key == paste_chord.key && clipboard_modifiers_match => {
+                EventType::KeyPress(key)
+                    if chord_matches_key(
+                        &chords.paste,
+                        key,
+                        is_ctrl_down,
+                        is_alt_down,
+                        is_meta_down,
+                        is_shift_down,
+                    ) =>
+                {
                     callback_clipboard_key_active.store(true, Ordering::Relaxed);
                     try_send_captured_input(
                         &tx,
-                        &send_ctx,
+                        &state,
                         CapturedInput {
                             target,
                             event: CapturedEvent::ClipboardPaste,
@@ -264,7 +217,7 @@ pub(crate) fn run_input_grab(
                     return None;
                 }
                 EventType::KeyRelease(key)
-                    if key == paste_chord.key
+                    if key == chords.paste.key
                         && callback_clipboard_key_active.load(Ordering::Relaxed) =>
                 {
                     callback_clipboard_key_active.store(false, Ordering::Relaxed);
@@ -273,16 +226,19 @@ pub(crate) fn run_input_grab(
                 _ => {}
             }
 
-            let copy_file_modifiers_match = (!copy_file_chord.ctrl || is_ctrl_down)
-                && (!copy_file_chord.alt || is_alt_down)
-                && (!copy_file_chord.meta || is_meta_down)
-                && (!copy_file_chord.shift || is_shift_down);
-            if matches!(event.event_type, EventType::KeyPress(key) if key == copy_file_chord.key)
-                && copy_file_modifiers_match
+            if let EventType::KeyPress(key) = event.event_type
+                && chord_matches_key(
+                    &chords.copy_file,
+                    key,
+                    is_ctrl_down,
+                    is_alt_down,
+                    is_meta_down,
+                    is_shift_down,
+                )
             {
                 try_send_captured_input(
                     &tx,
-                    &send_ctx,
+                    &state,
                     CapturedInput {
                         target,
                         event: CapturedEvent::CopyFileCommand,
@@ -293,10 +249,10 @@ pub(crate) fn run_input_grab(
         }
 
         let directional_chords = [
-            (&up_chord, ActiveTarget::Up),
-            (&down_chord, ActiveTarget::Down),
-            (&left_chord, ActiveTarget::Left),
-            (&right_chord, ActiveTarget::Right),
+            (&chords.up, ActiveTarget::Up),
+            (&chords.down, ActiveTarget::Down),
+            (&chords.left, ActiveTarget::Left),
+            (&chords.right, ActiveTarget::Right),
         ];
         match event.event_type {
             EventType::KeyPress(key) => {
@@ -350,7 +306,7 @@ pub(crate) fn run_input_grab(
                     {
                         try_send_host_edge(
                             &tx,
-                            &send_ctx,
+                            &state,
                             &mut edge_zone,
                             edge,
                             now,
@@ -368,21 +324,17 @@ pub(crate) fn run_input_grab(
                     EventType::MouseMove { x, y } => {
                         #[cfg(target_os = "macos")]
                         if should_defer_to_macos_mouse_delta(
-                            pointer_lock_active.load(Ordering::Acquire),
-                            pointer_tap_healthy.load(Ordering::Acquire),
+                            state.pointer_lock_active.load(Ordering::Acquire),
+                            state.pointer_tap_healthy.load(Ordering::Acquire),
                         ) {
                             return Some(event);
                         }
-                        #[cfg(not(target_os = "macos"))]
-                        let _ = &pointer_tap_healthy;
 
-                        let (dx, dy) = if pointer_lock_active.load(Ordering::Relaxed) {
-                            let pinned = {
-                                let pinned = pinned_pointer_pos
-                                    .lock()
-                                    .expect("pinned pointer mutex poisoned");
-                                *pinned
-                            };
+                        let (dx, dy) = if state.pointer_lock_active.load(Ordering::Relaxed) {
+                            let pinned = *state
+                                .pinned_pointer_pos
+                                .lock()
+                                .expect("pinned pointer mutex poisoned");
 
                             if let Some((pin_x, pin_y)) = pinned {
                                 let dx = x - pin_x;
@@ -415,7 +367,8 @@ pub(crate) fn run_input_grab(
                     }
                     other => normalize_non_motion_event(other),
                 };
-                runtime_stats
+                state
+                    .runtime_stats
                     .normalized_events
                     .fetch_add(1, Ordering::Relaxed);
 
@@ -423,7 +376,7 @@ pub(crate) fn run_input_grab(
                     matches!(&captured_event, CapturedEvent::MouseMoveRelative { .. });
                 try_send_captured_input_with_policy(
                     &tx,
-                    &send_ctx,
+                    &state,
                     CapturedInput {
                         target,
                         event: captured_event,
@@ -458,42 +411,34 @@ pub(crate) fn normalize_non_motion_event(event: EventType) -> CapturedEvent {
 
 fn try_send_captured_input(
     tx: &mpsc::Sender<CapturedInput>,
-    send_ctx: &CaptureSendContext,
+    state: &HostState,
     captured: CapturedInput,
 ) -> bool {
-    try_send_captured_input_with_policy(tx, send_ctx, captured, false)
+    try_send_captured_input_with_policy(tx, state, captured, false)
 }
 
 fn try_send_captured_input_with_policy(
     tx: &mpsc::Sender<CapturedInput>,
-    send_ctx: &CaptureSendContext,
+    state: &HostState,
     captured: CapturedInput,
     drop_if_full: bool,
 ) -> bool {
     match tx.try_send(captured) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) if drop_if_full => {
-            send_ctx
+            state
                 .runtime_stats
                 .captured_queue_full_mouse_dropped
                 .fetch_add(1, Ordering::Relaxed);
             false
         }
         Err(TrySendError::Full(_)) => {
-            send_ctx
+            state
                 .runtime_stats
                 .captured_queue_full_non_mouse_dropped
                 .fetch_add(1, Ordering::Relaxed);
-            force_local_on_capture_saturation(
-                &send_ctx.active_target,
-                &send_ctx.target_epoch,
-                &send_ctx.pointer_lock_active,
-                &send_ctx.pointer_hidden,
-                &send_ctx.pinned_pointer_pos,
-                &send_ctx.pending_release_sides,
-                &send_ctx.pending_clipboard_request,
-            );
-            send_ctx
+            force_local_if_remote(state, "capture queue saturated");
+            state
                 .runtime_stats
                 .recovery_events
                 .fetch_add(1, Ordering::Relaxed);
@@ -509,7 +454,7 @@ fn try_send_captured_input_with_policy(
 
 fn try_send_host_edge(
     tx: &mpsc::Sender<CapturedInput>,
-    send_ctx: &CaptureSendContext,
+    state: &HostState,
     edge_zone: &mut EdgeZoneTracker,
     edge: ScreenEdge,
     now: Instant,
@@ -521,7 +466,7 @@ fn try_send_host_edge(
 
     let sent = try_send_captured_input(
         tx,
-        send_ctx,
+        state,
         CapturedInput {
             target: ActiveTarget::Local,
             event: CapturedEvent::HostEdgeReached { edge },
@@ -530,59 +475,6 @@ fn try_send_host_edge(
     if sent {
         edge_zone.mark_triggered();
     }
-}
-
-#[derive(Clone)]
-struct CaptureSendContext {
-    runtime_stats: Arc<RuntimeStats>,
-    active_target: Arc<AtomicU8>,
-    target_epoch: Arc<AtomicU64>,
-    pointer_lock_active: Arc<AtomicBool>,
-    pointer_hidden: Arc<AtomicBool>,
-    pinned_pointer_pos: Arc<Mutex<Option<(f64, f64)>>>,
-    pending_release_sides: Arc<AtomicU8>,
-    pending_clipboard_request: Arc<Mutex<Option<PendingClipboardRequest>>>,
-}
-
-fn force_local_on_capture_saturation(
-    active_target: &Arc<AtomicU8>,
-    target_epoch: &Arc<AtomicU64>,
-    pointer_lock_active: &Arc<AtomicBool>,
-    pointer_hidden: &Arc<AtomicBool>,
-    pinned_pointer_pos: &Arc<Mutex<Option<(f64, f64)>>>,
-    pending_release_sides: &Arc<AtomicU8>,
-    pending_clipboard_request: &Arc<Mutex<Option<PendingClipboardRequest>>>,
-) {
-    let _transition_guard = TARGET_TRANSITION_LOCK
-        .lock()
-        .expect("target transition mutex poisoned");
-    let target = ActiveTarget::from_u8(active_target.load(Ordering::Relaxed));
-    if matches!(target, ActiveTarget::Local) {
-        return;
-    }
-
-    active_target.store(ActiveTarget::Local.to_u8(), Ordering::Relaxed);
-    target_epoch.fetch_add(1, Ordering::AcqRel);
-    pending_clipboard_request
-        .lock()
-        .expect("clipboard request mutex poisoned")
-        .take();
-    if let Some(side) = target.to_side() {
-        pending_release_sides.fetch_or(side.release_bit(), Ordering::AcqRel);
-    }
-    pointer_lock_active.store(false, Ordering::Relaxed);
-    if let Err(err) = host_mouse::set_pointer_dissociation(false) {
-        warn!("failed to disable pointer dissociation after queue saturation: {err:#}");
-    }
-    let was_hidden = pointer_hidden.swap(false, Ordering::Relaxed);
-    if was_hidden && let Err(err) = host_mouse::set_pointer_visible(true) {
-        warn!("failed to show pointer after queue saturation: {err:#}");
-        pointer_hidden.store(true, Ordering::Relaxed);
-    }
-    let mut pinned = pinned_pointer_pos
-        .lock()
-        .expect("pinned pointer mutex poisoned");
-    *pinned = None;
 }
 
 pub(crate) fn parse_detach_chord(chord: &str) -> Result<DetachChord> {
@@ -837,15 +729,6 @@ impl EdgeZoneTracker {
         self.entered_at = None;
         self.triggered = false;
         self.disarmed_edge = None;
-    }
-}
-
-fn edge_for_side(side: Side) -> ScreenEdge {
-    match side {
-        Side::Left => ScreenEdge::Left,
-        Side::Right => ScreenEdge::Right,
-        Side::Up => ScreenEdge::Up,
-        Side::Down => ScreenEdge::Down,
     }
 }
 
@@ -1373,31 +1256,15 @@ mod tests {
         })
         .expect("test queue should accept its first item");
 
-        let send_ctx = CaptureSendContext {
-            runtime_stats: Arc::new(RuntimeStats::default()),
-            active_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
-            target_epoch: Arc::new(AtomicU64::new(0)),
-            pointer_lock_active: Arc::new(AtomicBool::new(false)),
-            pointer_hidden: Arc::new(AtomicBool::new(false)),
-            pinned_pointer_pos: Arc::new(Mutex::new(None)),
-            pending_release_sides: Arc::new(AtomicU8::new(0)),
-            pending_clipboard_request: Arc::new(Mutex::new(None)),
-        };
+        let state = HostState::new_for_test();
         let mut tracker = EdgeZoneTracker::new();
         let start = Instant::now();
         let dwell = Duration::from_millis(150);
 
+        try_send_host_edge(&tx, &state, &mut tracker, ScreenEdge::Right, start, dwell);
         try_send_host_edge(
             &tx,
-            &send_ctx,
-            &mut tracker,
-            ScreenEdge::Right,
-            start,
-            dwell,
-        );
-        try_send_host_edge(
-            &tx,
-            &send_ctx,
+            &state,
             &mut tracker,
             ScreenEdge::Right,
             start + dwell,

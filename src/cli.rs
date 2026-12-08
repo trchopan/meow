@@ -13,6 +13,17 @@ pub(crate) enum OverlayPosition {
     BottomLeft,
 }
 
+impl OverlayPosition {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::TopRight => "top-right",
+            Self::TopLeft => "top-left",
+            Self::BottomRight => "bottom-right",
+            Self::BottomLeft => "bottom-left",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "meow", version, about = "Control nearby machines with iroh")]
 pub(crate) struct Cli {

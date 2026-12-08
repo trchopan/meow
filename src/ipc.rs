@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     host_mouse,
-    model::{ActiveTarget, HostState, RemotePointerMode, Side, TARGET_TRANSITION_LOCK},
+    model::{ActiveTarget, HostState, RemotePointerMode, Side},
     presentation::print_status_response,
     state::{host_state_path, load_or_create_host_state, socket_path, write_host_state_file},
 };
@@ -69,7 +69,6 @@ pub(crate) struct StatusPayload {
     pub(crate) active: ActiveTarget,
     pub(crate) pointer_mode: RemotePointerMode,
     pub(crate) attached: Vec<Side>,
-    #[serde(default)]
     pub(crate) paths: HashMap<Side, ConnectionPath>,
     pub(crate) captured_events: u64,
     pub(crate) normalized_events: u64,
@@ -155,7 +154,7 @@ async fn handle_control_request(stream: &mut UnixStream, state: HostState) -> Re
             state.shutdown_requested.store(true, Ordering::Relaxed);
             state.shutdown_notify.notify_waiters();
             apply_target_change(&state, ActiveTarget::Local, "daemon stop");
-            ensure_pointer_restored();
+            ensure_pointer_restored(&state);
             let response = IpcResponse {
                 ok: true,
                 message: "stopping host daemon".to_string(),
@@ -173,8 +172,9 @@ async fn handle_control_request(stream: &mut UnixStream, state: HostState) -> Re
 }
 
 #[cfg(not(test))]
-pub(crate) fn ensure_pointer_restored() {
-    let _transition_guard = TARGET_TRANSITION_LOCK
+pub(crate) fn ensure_pointer_restored(state: &HostState) {
+    let _transition_guard = state
+        .transition_lock
         .lock()
         .expect("target transition mutex poisoned");
     if let Err(err) = host_mouse::set_pointer_dissociation(false) {
@@ -186,7 +186,7 @@ pub(crate) fn ensure_pointer_restored() {
 }
 
 #[cfg(test)]
-pub(crate) fn ensure_pointer_restored() {}
+pub(crate) fn ensure_pointer_restored(_state: &HostState) {}
 
 pub(crate) async fn switch_target(state: &HostState, target: ActiveTarget) -> IpcResponse {
     if !switch_target_if_attached(state, target, "control command").await {
@@ -195,7 +195,7 @@ pub(crate) async fn switch_target(state: &HostState, target: ActiveTarget) -> Ip
             .expect("detached target validation only applies to remote targets");
         return IpcResponse {
             ok: false,
-            message: format!("no remote attached on {side:?}").to_lowercase(),
+            message: format!("no remote attached on {side}"),
             status: Some(status_payload(state).await),
         };
     }
@@ -253,8 +253,17 @@ fn persist_pointer_mode(endpoint_id: iroh::EndpointId, mode: RemotePointerMode) 
     write_host_state_file(&path, &persisted)
 }
 
+pub(crate) fn force_local_if_remote(state: &HostState, context: &str) -> bool {
+    if ActiveTarget::from_u8(state.active_target.load(Ordering::Relaxed)) == ActiveTarget::Local {
+        return false;
+    }
+    apply_target_change(state, ActiveTarget::Local, context);
+    true
+}
+
 pub(crate) fn apply_target_change(state: &HostState, target: ActiveTarget, context: &str) {
-    let _transition_guard = TARGET_TRANSITION_LOCK
+    let _transition_guard = state
+        .transition_lock
         .lock()
         .expect("target transition mutex poisoned");
     if state.shutdown_requested.load(Ordering::Acquire) && target != ActiveTarget::Local {
@@ -405,7 +414,8 @@ fn schedule_pointer_lock_recovery(state: &HostState, expected_target: ActiveTarg
     thread::spawn(move || {
         for attempt in 1..=POINTER_LOCK_RECOVERY_ATTEMPTS {
             thread::sleep(POINTER_LOCK_RECOVERY_DELAY);
-            let _transition_guard = TARGET_TRANSITION_LOCK
+            let _transition_guard = state
+                .transition_lock
                 .lock()
                 .expect("target transition mutex poisoned");
             let expected_target =
@@ -537,44 +547,17 @@ pub(crate) async fn cleanup_stale_socket() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
+    use std::sync::atomic::AtomicU64;
 
     use iroh::{EndpointId, SecretKey};
     use tokio::net::UnixStream;
-    use tokio::sync::{Notify, RwLock, mpsc};
+    use tokio::sync::mpsc;
 
-    use crate::model::{HostState, PeerMessage, PendingClipboardRequest, RemotePeer, RuntimeStats};
-
-    fn test_host_state() -> HostState {
-        HostState {
-            blob_runtime: crate::blob::BlobRuntime::disabled(),
-            endpoint_id: EndpointId::from(SecretKey::generate().public()),
-            active_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
-            remote_pointer_mode: Arc::new(AtomicU8::new(RemotePointerMode::EdgeToEdge.to_u8())),
-            pointer_lock_active: Arc::new(AtomicBool::new(false)),
-            pointer_hidden: Arc::new(AtomicBool::new(false)),
-            pinned_pointer_pos: Arc::new(std::sync::Mutex::new(None)),
-            pointer_lock_recovery_running: Arc::new(AtomicBool::new(false)),
-            pointer_lock_recovery_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
-            pointer_lock_recovery_generation: Arc::new(AtomicU64::new(0)),
-            pointer_tap_healthy: Arc::new(AtomicBool::new(false)),
-            remotes: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            next_remote_generation: Arc::new(AtomicU64::new(1)),
-            pending_release_sides: Arc::new(AtomicU8::new(0)),
-            last_remote_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
-            target_epoch: Arc::new(AtomicU64::new(0)),
-            next_clipboard_request: Arc::new(AtomicU64::new(1)),
-            pending_clipboard_request: Arc::new(std::sync::Mutex::new(None)),
-            transfer_registry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            runtime_stats: Arc::new(RuntimeStats::default()),
-            shutdown_requested: Arc::new(AtomicBool::new(false)),
-            shutdown_notify: Arc::new(Notify::new()),
-        }
-    }
+    use crate::model::{HostState, PeerMessage, PendingClipboardRequest, RemotePeer};
 
     #[tokio::test]
     async fn stop_command_sets_shutdown_flag_and_returns_ok() {
-        let state = test_host_state();
+        let state = HostState::new_for_test();
         let (mut client, mut server) = UnixStream::pair().expect("pair");
 
         let request = serde_json::to_vec(&IpcCommand::Stop).expect("serialize stop request");
@@ -599,7 +582,7 @@ mod tests {
 
     #[test]
     fn target_change_records_release_for_previous_remote_side() {
-        let state = test_host_state();
+        let state = HostState::new_for_test();
         *state
             .pending_clipboard_request
             .lock()
@@ -642,7 +625,7 @@ mod tests {
             Side::Right.release_bit()
         );
 
-        let state = test_host_state();
+        let state = HostState::new_for_test();
         apply_target_change(&state, ActiveTarget::Right, "test first side");
         apply_target_change(&state, ActiveTarget::Left, "test second side");
         apply_target_change(&state, ActiveTarget::Right, "test return side");
@@ -658,7 +641,7 @@ mod tests {
 
     #[test]
     fn shutdown_rejects_new_remote_target_changes() {
-        let state = test_host_state();
+        let state = HostState::new_for_test();
         state.shutdown_requested.store(true, Ordering::Release);
 
         apply_target_change(&state, ActiveTarget::Right, "late remote switch");
@@ -688,7 +671,7 @@ mod tests {
 
     #[tokio::test]
     async fn switch_target_rejects_detached_remote() {
-        let state = test_host_state();
+        let state = HostState::new_for_test();
 
         let response = switch_target(&state, ActiveTarget::Right).await;
 
@@ -702,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn switch_target_validates_and_activates_under_one_lock() {
-        let state = test_host_state();
+        let state = HostState::new_for_test();
         let (input_tx, _input_rx) = mpsc::channel::<PeerMessage>(1);
         state.remotes.write().await.insert(
             Side::Right,
@@ -766,12 +749,5 @@ mod tests {
         assert!(decoded.pointer_lock_active);
         assert!(decoded.pointer_tap_healthy);
         assert_eq!(decoded.capture_tap_stopped, 2);
-
-        let mut old_payload = serde_json::to_value(&payload).expect("serialize payload");
-        old_payload.as_object_mut().unwrap().remove("paths");
-        let decoded: StatusPayload =
-            serde_json::from_value(old_payload).expect("deserialize older payload");
-        assert_eq!(decoded.attached, payload.attached);
-        assert!(decoded.paths.is_empty());
     }
 }

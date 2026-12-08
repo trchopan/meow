@@ -160,10 +160,7 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
                 event: wire_event,
             } => {
                 let Some(event) = wire_event_to_rdev(&wire_event) else {
-                    debug!(
-                        "client ignored modifier-only protocol event: {:?}",
-                        wire_event
-                    );
+                    debug!("client ignored unmapped protocol event: {:?}", wire_event);
                     continue;
                 };
                 if test_drop_sequence == Some(seq) {
@@ -487,7 +484,6 @@ fn wire_event_to_rdev(event: &WireEvent) -> Option<EventType> {
             delta_x: *delta_x,
             delta_y: *delta_y,
         }),
-        WireEvent::RelativeMotion { .. } | WireEvent::ModifierChanged { .. } => None,
     }
 }
 
@@ -1728,10 +1724,16 @@ mod tests {
         };
         assert!(is_injected_text_event(&wire_key, &key, false));
         assert!(!is_injected_text_event(&wire_key, &key, true));
-        let motion = WireEvent::RelativeMotion { dx: 1, dy: 1 };
+        let wheel = WireEvent::Wheel {
+            delta_x: 1,
+            delta_y: 1,
+        };
         assert!(!is_injected_text_event(
-            &motion,
-            &EventType::MouseMove { x: 1.0, y: 1.0 },
+            &wheel,
+            &EventType::Wheel {
+                delta_x: 1,
+                delta_y: 1
+            },
             false
         ));
         let modifier = WireEvent::Key {
