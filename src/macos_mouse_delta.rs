@@ -83,6 +83,7 @@ pub(crate) fn run_macos_mouse_delta_capture(
                 if matches!(event_type, CGEventType::TapDisabledByTimeout) {
                     if !port.is_null() {
                         unsafe { CGEventTapEnable(port, true) };
+                        callback_pointer_tap_healthy.store(true, Ordering::Release);
                         info!("re-enabled macOS mouse CGEventTap after timeout");
                     } else {
                         warn!("macOS mouse CGEventTap timed out before its port was ready");
@@ -92,6 +93,7 @@ pub(crate) fn run_macos_mouse_delta_capture(
                     if let Some(attempt) = next_user_disable_attempt(attempt, !port.is_null()) {
                         callback_user_disable_retries.store(attempt, Ordering::Relaxed);
                         unsafe { CGEventTapEnable(port, true) };
+                        callback_pointer_tap_healthy.store(true, Ordering::Release);
                         info!(
                             "re-enabled macOS mouse CGEventTap after user-input disable (attempt {attempt}/{MAX_USER_DISABLE_RETRIES})"
                         );
@@ -171,6 +173,7 @@ pub(crate) fn run_macos_mouse_delta_capture(
                 warn!("failed to warp pointer to pinned position ({pin_x:.2},{pin_y:.2}): {err:#}");
             }
 
+            event.set_type(CGEventType::Null);
             None
         },
     )

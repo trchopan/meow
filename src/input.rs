@@ -65,6 +65,7 @@ pub(crate) fn run_input_grab(
     active_target: Arc<AtomicU8>,
     target_epoch: Arc<AtomicU64>,
     pointer_lock_active: Arc<AtomicBool>,
+    pointer_tap_healthy: Arc<AtomicBool>,
     pointer_hidden: Arc<AtomicBool>,
     pinned_pointer_pos: Arc<Mutex<Option<(f64, f64)>>>,
     pending_release_sides: Arc<AtomicU8>,
@@ -366,9 +367,14 @@ pub(crate) fn run_input_grab(
                 let captured_event = match event.event_type {
                     EventType::MouseMove { x, y } => {
                         #[cfg(target_os = "macos")]
-                        if pointer_lock_active.load(Ordering::Relaxed) {
-                            return None;
+                        if should_defer_to_macos_mouse_delta(
+                            pointer_lock_active.load(Ordering::Acquire),
+                            pointer_tap_healthy.load(Ordering::Acquire),
+                        ) {
+                            return Some(event);
                         }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = &pointer_tap_healthy;
 
                         let (dx, dy) = if pointer_lock_active.load(Ordering::Relaxed) {
                             let pinned = {
@@ -736,6 +742,11 @@ pub(crate) fn default_right_key() -> String {
 pub(crate) fn clamp_relative_delta(delta: f64) -> i32 {
     const MAX_RELATIVE_MOUSE_DELTA: i32 = 10_000;
     (delta.round() as i32).clamp(-MAX_RELATIVE_MOUSE_DELTA, MAX_RELATIVE_MOUSE_DELTA)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_defer_to_macos_mouse_delta(pointer_lock_active: bool, pointer_tap_healthy: bool) -> bool {
+    pointer_lock_active && pointer_tap_healthy
 }
 
 fn detect_host_edge_zone_in_display(
@@ -1402,5 +1413,13 @@ mod tests {
             normalize_non_motion_event(EventType::KeyPress(Key::KeyA)),
             CapturedEvent::Raw(EventType::KeyPress(Key::KeyA))
         ));
+    }
+
+    #[test]
+    fn macos_mouse_delta_deferral_requires_active_lock_and_healthy_tap() {
+        assert!(!should_defer_to_macos_mouse_delta(false, false));
+        assert!(!should_defer_to_macos_mouse_delta(true, false));
+        assert!(!should_defer_to_macos_mouse_delta(false, true));
+        assert!(should_defer_to_macos_mouse_delta(true, true));
     }
 }

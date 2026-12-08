@@ -160,6 +160,7 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
         let input_active_target = active_target.clone();
         let input_target_epoch = target_epoch.clone();
         let input_pointer_lock_active = pointer_lock_active.clone();
+        let input_pointer_tap_healthy = pointer_tap_healthy.clone();
         let input_pointer_hidden = pointer_hidden.clone();
         let input_pinned_pointer_pos = pinned_pointer_pos.clone();
         let input_pending_release_sides = pending_release_sides.clone();
@@ -177,6 +178,7 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
                 input_active_target,
                 input_target_epoch,
                 input_pointer_lock_active,
+                input_pointer_tap_healthy,
                 input_pointer_hidden,
                 input_pinned_pointer_pos,
                 input_pending_release_sides,
