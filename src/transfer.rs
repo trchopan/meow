@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,17 +8,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use iroh::{Endpoint, endpoint::Connection, protocol::ProtocolHandler};
 use iroh_blobs::{Hash, store::fs::FsStore, ticket::BlobTicket};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
-use crate::file_transfer;
-use rand::RngCore;
+use crate::protocol::{MAX_TRANSFER_FRAME_SIZE, read_framed_with_limit, write_framed_with_limit};
 
 const REFERENCE_PREFIX: &str = "meow1-";
 const REFERENCE_MAX_BYTES: usize = 16 * 1024;
 const REFERENCE_TTL_SECS: u64 = 24 * 60 * 60;
 pub(crate) const TRANSFER_ALPN: &[u8] = b"meow/file-transfer/1";
-const MAX_TRANSFER_SIZE: u64 = 100 * 1024 * 1024;
+pub(crate) const MAX_TRANSFER_SIZE: u64 = 100 * 1024 * 1024;
 const TRANSFER_TIMEOUT_SECS: u64 = 10 * 60;
 const MAX_ACTIVE_GRANTS: usize = 256;
 const MAX_ATTEMPTS: u8 = 3;
@@ -44,6 +45,102 @@ struct TransferReference {
     digest: [u8; 32],
 }
 
+pub(crate) fn sanitize_filename(name: &str) -> String {
+    let name = Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("meow-file");
+    let name = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    if name.is_empty() || name == "." || name == ".." {
+        "meow-file".to_string()
+    } else {
+        name
+    }
+}
+
+pub(crate) struct ReceiveTarget {
+    temporary_path: PathBuf,
+    destination: PathBuf,
+}
+
+impl ReceiveTarget {
+    pub(crate) fn new(destination: &Path) -> Result<Self> {
+        let destination = if destination.is_absolute() {
+            destination.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(destination)
+        };
+        let directory = destination
+            .parent()
+            .context("destination has no parent directory")?;
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("failed to create {}", directory.display()))?;
+        let filename = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("destination filename is not valid UTF-8")?;
+        let (temporary_path, _) = create_temporary_file(directory, filename)?;
+        Ok(Self {
+            temporary_path,
+            destination,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.temporary_path
+    }
+
+    pub(crate) fn finish(self) -> Result<PathBuf> {
+        match std::fs::hard_link(&self.temporary_path, &self.destination) {
+            Ok(()) => std::fs::remove_file(&self.temporary_path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("destination already exists: {}", self.destination.display())
+            }
+            Err(err) => Err(err),
+        }
+        .with_context(|| format!("failed to finalize {}", self.destination.display()))?;
+        Ok(self.destination.clone())
+    }
+}
+
+impl Drop for ReceiveTarget {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temporary_path);
+    }
+}
+
+fn create_temporary_file(directory: &Path, filename: &str) -> Result<(PathBuf, File)> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    for index in 0..1000 {
+        let path = directory.join(format!(
+            ".{}.part-{}-{index}",
+            sanitize_filename(filename),
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err).context("failed to create temporary file"),
+        }
+    }
+    bail!("failed to find an unused temporary filename")
+}
+
 pub(crate) fn create_reference(
     ticket: &BlobTicket,
     filename: &str,
@@ -62,7 +159,7 @@ pub(crate) fn create_reference(
         ticket: ticket.to_string(),
         capability: capability.clone(),
         expires_at,
-        filename: file_transfer::sanitize_filename(filename),
+        filename: sanitize_filename(filename),
         size,
         digest,
     };
@@ -173,7 +270,7 @@ pub(crate) fn parse_reference(value: &str) -> Result<(BlobTicket, String, Transf
     }
     Ok((
         ticket.clone(),
-        file_transfer::sanitize_filename(&reference.filename),
+        sanitize_filename(&reference.filename),
         TransferGrant {
             hash: ticket.hash(),
             size: reference.size,
@@ -201,7 +298,7 @@ pub(crate) async fn receive_file(
 ) -> Result<PathBuf> {
     let (ticket, source_filename, grant, capability) = parse_reference(reference)?;
     let destination = resolve_destination(destination, &source_filename)?;
-    let temporary = file_transfer::ReceiveTarget::new(&destination)?;
+    let temporary = ReceiveTarget::new(&destination)?;
     let connection = tokio::time::timeout(
         Duration::from_secs(TRANSFER_TIMEOUT_SECS),
         endpoint.connect(ticket.addr().clone(), TRANSFER_ALPN),
@@ -209,16 +306,17 @@ pub(crate) async fn receive_file(
     .await
     .context("transfer connection timed out")??;
     let (mut send, mut recv) = connection.open_bi().await?;
-    write_frame(
+    write_framed_with_limit(
         &mut send,
         &TransferRequest {
             capability: capability.clone(),
         },
+        MAX_TRANSFER_FRAME_SIZE,
     )
     .await?;
     let response: TransferResponse = tokio::time::timeout(
         Duration::from_secs(TRANSFER_TIMEOUT_SECS),
-        read_frame(&mut recv),
+        read_framed_with_limit(&mut recv, MAX_TRANSFER_FRAME_SIZE),
     )
     .await
     .context("transfer response timed out")??;
@@ -257,13 +355,14 @@ pub(crate) async fn receive_file(
         bail!("downloaded file failed integrity verification");
     }
     let path = temporary.finish()?;
-    write_frame(
+    write_framed_with_limit(
         &mut send,
         &TransferComplete {
             capability,
             size: grant.size,
             digest: grant.digest,
         },
+        MAX_TRANSFER_FRAME_SIZE,
     )
     .await?;
     Ok(path)
@@ -302,7 +401,8 @@ impl ProtocolHandler for TransferProtocol {
         let capability_for_error = capability.clone();
         let result = async {
             let (mut send, mut recv) = connection.accept_bi().await?;
-            let request: TransferRequest = read_frame(&mut recv).await?;
+            let request: TransferRequest =
+                read_framed_with_limit(&mut recv, MAX_TRANSFER_FRAME_SIZE).await?;
             *capability
                 .lock()
                 .expect("transfer capability mutex poisoned") = Some(request.capability.clone());
@@ -323,13 +423,14 @@ impl ProtocolHandler for TransferProtocol {
             if size != grant.size {
                 bail!("transfer blob size changed");
             }
-            write_frame(
+            write_framed_with_limit(
                 &mut send,
                 &TransferResponse {
                     ok: true,
                     size,
                     digest: grant.digest,
                 },
+                MAX_TRANSFER_FRAME_SIZE,
             )
             .await?;
             let reader = self.store.reader(grant.hash);
@@ -341,7 +442,7 @@ impl ProtocolHandler for TransferProtocol {
             .context("transfer timed out")??;
             let completion: TransferComplete = tokio::time::timeout(
                 Duration::from_secs(TRANSFER_TIMEOUT_SECS),
-                read_frame(&mut recv),
+                read_framed_with_limit(&mut recv, MAX_TRANSFER_FRAME_SIZE),
             )
             .await
             .context("transfer completion timed out")??;
@@ -402,30 +503,6 @@ fn random_capability() -> String {
     hex_encode(&bytes)
 }
 
-async fn write_frame<T: Serialize>(send: &mut iroh::endpoint::SendStream, value: &T) -> Result<()> {
-    let bytes = bincode::serialize(value)?;
-    if bytes.len() > 16 * 1024 {
-        bail!("transfer frame too large");
-    }
-    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    Ok(())
-}
-
-async fn read_frame<T: for<'de> Deserialize<'de>>(
-    recv: &mut iroh::endpoint::RecvStream,
-) -> Result<T> {
-    let mut length = [0u8; 4];
-    recv.read_exact(&mut length).await?;
-    let length = u32::from_be_bytes(length) as usize;
-    if length > 16 * 1024 {
-        bail!("transfer frame too large");
-    }
-    let mut bytes = vec![0u8; length];
-    recv.read_exact(&mut bytes).await?;
-    Ok(bincode::deserialize(&bytes)?)
-}
-
 fn resolve_destination(destination: Option<&Path>, filename: &str) -> Result<PathBuf> {
     let Some(destination) = destination else {
         return Ok(std::env::current_dir()?.join(filename));
@@ -471,6 +548,28 @@ mod tests {
     use super::*;
     use iroh::{EndpointId, SecretKey};
     use iroh_blobs::{BlobFormat, Hash};
+
+    #[test]
+    fn sanitizes_paths_and_control_characters() {
+        assert_eq!(sanitize_filename("../../hello.txt"), "hello.txt");
+        assert_eq!(sanitize_filename("bad\nname.txt"), "bad_name.txt");
+        assert_eq!(sanitize_filename(".."), "meow-file");
+    }
+
+    #[test]
+    fn refuses_existing_destination_without_replacing_it() {
+        let directory =
+            std::env::temp_dir().join(format!("meow-transfer-{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("file.txt");
+        std::fs::write(&destination, b"original").unwrap();
+        let target = ReceiveTarget::new(&destination).unwrap();
+        std::fs::write(target.path(), b"replacement").unwrap();
+        assert!(target.finish().is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
     #[test]
     fn hex_round_trips() {

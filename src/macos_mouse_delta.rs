@@ -1,6 +1,6 @@
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    Arc,
+    atomic::{AtomicU8, Ordering},
 };
 
 use anyhow::Result;
@@ -10,7 +10,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use crate::{
     host_mouse,
     input::clamp_relative_delta,
-    model::{ActiveTarget, CapturedEvent, CapturedInput, RuntimeStats, TARGET_TRANSITION_LOCK},
+    ipc::apply_target_change,
+    model::{ActiveTarget, CapturedEvent, CapturedInput, HostState},
 };
 
 fn should_capture_motion(target: ActiveTarget, pointer_lock_active: bool) -> bool {
@@ -27,16 +28,9 @@ fn next_user_disable_attempt(attempt: u8, port_ready: bool) -> Option<u8> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_macos_mouse_delta_capture(
     tx: mpsc::Sender<CapturedInput>,
-    runtime_stats: Arc<RuntimeStats>,
-    active_target: Arc<AtomicU8>,
-    pointer_lock_active: Arc<AtomicBool>,
-    pointer_hidden: Arc<AtomicBool>,
-    pinned_pointer_pos: Arc<Mutex<Option<(f64, f64)>>>,
-    pending_release_sides: Arc<AtomicU8>,
-    pointer_tap_healthy: Arc<AtomicBool>,
+    state: HostState,
 ) -> Result<()> {
     use anyhow::anyhow;
     use core_foundation::base::TCFType;
@@ -57,8 +51,7 @@ pub(crate) fn run_macos_mouse_delta_capture(
     let callback_tap_port = tap_port.clone();
     let user_disable_retries = Arc::new(AtomicU8::new(0));
     let callback_user_disable_retries = user_disable_retries.clone();
-    let callback_pointer_tap_healthy = pointer_tap_healthy.clone();
-    let callback_runtime_stats = runtime_stats.clone();
+    let callback_state = state.clone();
 
     let tap = CGEventTap::new(
         CGEventTapLocation::HID,
@@ -71,19 +64,20 @@ pub(crate) fn run_macos_mouse_delta_capture(
             CGEventType::OtherMouseDragged,
         ],
         move |_proxy, event_type, event: &CGEvent| {
-            let _transition_guard = TARGET_TRANSITION_LOCK
-                .lock()
-                .expect("target transition mutex poisoned");
             if matches!(
                 event_type,
                 CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
             ) {
-                callback_pointer_tap_healthy.store(false, Ordering::Release);
+                callback_state
+                    .pointer_tap_healthy
+                    .store(false, Ordering::Release);
                 let port = callback_tap_port.load(Ordering::Relaxed);
                 if matches!(event_type, CGEventType::TapDisabledByTimeout) {
                     if !port.is_null() {
                         unsafe { CGEventTapEnable(port, true) };
-                        callback_pointer_tap_healthy.store(true, Ordering::Release);
+                        callback_state
+                            .pointer_tap_healthy
+                            .store(true, Ordering::Release);
                         info!("re-enabled macOS mouse CGEventTap after timeout");
                     } else {
                         warn!("macOS mouse CGEventTap timed out before its port was ready");
@@ -93,7 +87,9 @@ pub(crate) fn run_macos_mouse_delta_capture(
                     if let Some(attempt) = next_user_disable_attempt(attempt, !port.is_null()) {
                         callback_user_disable_retries.store(attempt, Ordering::Relaxed);
                         unsafe { CGEventTapEnable(port, true) };
-                        callback_pointer_tap_healthy.store(true, Ordering::Release);
+                        callback_state
+                            .pointer_tap_healthy
+                            .store(true, Ordering::Release);
                         info!(
                             "re-enabled macOS mouse CGEventTap after user-input disable (attempt {attempt}/{MAX_USER_DISABLE_RETRIES})"
                         );
@@ -102,38 +98,35 @@ pub(crate) fn run_macos_mouse_delta_capture(
                             "macOS mouse CGEventTap remained disabled after {MAX_USER_DISABLE_RETRIES} user-input recovery attempts"
                         );
                     } else {
-                        warn!("macOS mouse CGEventTap was disabled by user input before its port was ready");
+                        warn!(
+                            "macOS mouse CGEventTap was disabled by user input before its port was ready"
+                        );
                     }
-                    callback_runtime_stats
+                    callback_state
+                        .runtime_stats
                         .capture_tap_user_disabled
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                let previous_target = ActiveTarget::from_u8(active_target.load(Ordering::Relaxed));
-                active_target.store(ActiveTarget::Local.to_u8(), Ordering::Relaxed);
-                if let Some(side) = previous_target.to_side() {
-                    pending_release_sides.fetch_or(side.release_bit(), Ordering::AcqRel);
-                }
-                pointer_lock_active.store(false, Ordering::Relaxed);
-                callback_runtime_stats
+                callback_state
+                    .runtime_stats
                     .recovery_events
                     .fetch_add(1, Ordering::Relaxed);
-                if let Err(err) = host_mouse::set_pointer_dissociation(false) {
-                    warn!("failed to restore pointer association after tap disable: {err:#}");
-                }
-                if pointer_hidden.swap(false, Ordering::Relaxed)
-                    && let Err(err) = host_mouse::set_pointer_visible(true)
-                {
-                    warn!("failed to show pointer after tap disable: {err:#}");
-                    pointer_hidden.store(true, Ordering::Relaxed);
-                }
-                *pinned_pointer_pos
-                    .lock()
-                    .expect("pinned pointer mutex poisoned") = None;
+                apply_target_change(&callback_state, ActiveTarget::Local, "mouse tap disabled");
                 return Some(event.clone());
             }
-            callback_pointer_tap_healthy.store(true, Ordering::Release);
-            let target = ActiveTarget::from_u8(active_target.load(Ordering::Relaxed));
-            if !should_capture_motion(target, pointer_lock_active.load(Ordering::Relaxed)) {
+
+            let _transition_guard = callback_state
+                .transition_lock
+                .lock()
+                .expect("target transition mutex poisoned");
+            callback_state
+                .pointer_tap_healthy
+                .store(true, Ordering::Release);
+            let target = ActiveTarget::from_u8(callback_state.active_target.load(Ordering::Relaxed));
+            if !should_capture_motion(
+                target,
+                callback_state.pointer_lock_active.load(Ordering::Relaxed),
+            ) {
                 return Some(event.clone());
             }
 
@@ -151,7 +144,8 @@ pub(crate) fn run_macos_mouse_delta_capture(
                 }) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
-                        callback_runtime_stats
+                        callback_state
+                            .runtime_stats
                             .captured_queue_full_mouse_dropped
                             .fetch_add(1, Ordering::Relaxed);
                     }
@@ -161,12 +155,10 @@ pub(crate) fn run_macos_mouse_delta_capture(
                 }
             }
 
-            let pinned = {
-                let pinned = pinned_pointer_pos
-                    .lock()
-                    .expect("pinned pointer mutex poisoned");
-                *pinned
-            };
+            let pinned = *callback_state
+                .pinned_pointer_pos
+                .lock()
+                .expect("pinned pointer mutex poisoned");
             if let Some((pin_x, pin_y)) = pinned
                 && let Err(err) = host_mouse::warp_pointer(pin_x, pin_y)
             {
@@ -193,26 +185,20 @@ pub(crate) fn run_macos_mouse_delta_capture(
         run_loop.add_source(&loop_source, kCFRunLoopCommonModes);
     }
     tap.enable();
-    pointer_tap_healthy.store(true, Ordering::Release);
+    state.pointer_tap_healthy.store(true, Ordering::Release);
     CFRunLoop::run_current();
-    pointer_tap_healthy.store(false, Ordering::Release);
-    runtime_stats
+    state.pointer_tap_healthy.store(false, Ordering::Release);
+    state
+        .runtime_stats
         .capture_tap_stopped
         .fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_macos_mouse_delta_capture(
     _tx: mpsc::Sender<CapturedInput>,
-    _runtime_stats: Arc<RuntimeStats>,
-    _active_target: Arc<AtomicU8>,
-    _pointer_lock_active: Arc<AtomicBool>,
-    _pointer_hidden: Arc<AtomicBool>,
-    _pinned_pointer_pos: Arc<Mutex<Option<(f64, f64)>>>,
-    _pending_release_sides: Arc<AtomicU8>,
-    _pointer_tap_healthy: Arc<AtomicBool>,
+    _state: HostState,
 ) -> Result<()> {
     Ok(())
 }

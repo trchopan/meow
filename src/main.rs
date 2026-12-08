@@ -1,5 +1,3 @@
-#![allow(unexpected_cfgs)]
-
 use anyhow::Result;
 use clap::Parser;
 
@@ -9,7 +7,6 @@ mod cli;
 mod clipboard;
 mod dev;
 mod display;
-mod file_transfer;
 mod host;
 mod host_mouse;
 mod input;

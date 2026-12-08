@@ -38,100 +38,39 @@ pub(crate) async fn run_dev_smoke(args: DevSmokeArgs) -> Result<()> {
         bail!("duration must be > 0");
     }
 
-    let temp_dir = std::env::temp_dir().join(format!("meow-dev-{}", Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&temp_dir)
-        .with_context(|| format!("failed to create {}", temp_dir.display()))?;
+    run_with_isolated_host(
+        "dev",
+        "dev smoke state dir",
+        "failed to spawn host for dev smoke",
+        &[
+            ("MEOW_DEV_SMOKE", "1".to_string()),
+            ("MEOW_DEV_SIDE", args.side.as_str().to_string()),
+        ],
+        |temp_dir, host_id, secret| {
+            let attach_status = Command::new(std::env::current_exe()?)
+                .arg("attach")
+                .arg(host_id)
+                .arg(secret)
+                .arg("--side")
+                .arg(args.side.as_str())
+                .arg("--probe-received")
+                .arg("--probe-duration-secs")
+                .arg(args.duration_secs.to_string())
+                .arg("--no-inject")
+                .env("MEOW_STATE_DIR", temp_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .context("failed to run attach probe in dev smoke")?;
 
-    println!("dev smoke state dir: {}", temp_dir.display());
-
-    let mut host = match Command::new(std::env::current_exe()?)
-        .arg("host")
-        .env("MEOW_STATE_DIR", &temp_dir)
-        .env("MEOW_DEV_SMOKE", "1")
-        .env("MEOW_DEV_SIDE", side_arg(args.side))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            return Err(err).context("failed to spawn host for dev smoke");
-        }
-    };
-
-    let host_stdout = match host.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = cleanup_dev_smoke(&temp_dir, &mut host, None);
-            return Err(anyhow!("host stdout not available"));
-        }
-    };
-
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<(String, String)>(1);
-    let mut host_reader = Some(thread::spawn(move || {
-        let reader = BufReader::new(host_stdout);
-        let mut endpoint_id = None;
-        let mut secret = None;
-        let mut sent_ready = false;
-        for line_result in reader.lines() {
-            match line_result {
-                Ok(line) => {
-                    println!("[host] {line}");
-                    if let Some(id) = line.strip_prefix("Host endpoint id: ") {
-                        endpoint_id = Some(id.trim().to_string());
-                    } else if let Some(s) = line.strip_prefix("Session secret: ") {
-                        secret = Some(s.trim().to_string());
-                    }
-                    if !sent_ready && let (Some(id), Some(secret)) = (&endpoint_id, &secret) {
-                        let _ = ready_tx.send((id.clone(), secret.clone()));
-                        sent_ready = true;
-                    }
-                }
-                Err(_) => break,
+            if !attach_status.success() {
+                bail!("dev smoke attach probe failed with status {attach_status}");
             }
-        }
-    }));
 
-    let run_result = (|| -> Result<()> {
-        let (host_id, secret) = ready_rx
-            .recv_timeout(Duration::from_secs(10))
-            .context("timed out waiting for host endpoint id and session secret")?;
-
-        let attach_status = Command::new(std::env::current_exe()?)
-            .arg("attach")
-            .arg(&host_id)
-            .arg(&secret)
-            .arg("--side")
-            .arg(side_arg(args.side))
-            .arg("--probe-received")
-            .arg("--probe-duration-secs")
-            .arg(args.duration_secs.to_string())
-            .arg("--no-inject")
-            .env("MEOW_STATE_DIR", &temp_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("failed to run attach probe in dev smoke")?;
-
-        if !attach_status.success() {
-            bail!("dev smoke attach probe failed with status {attach_status}");
-        }
-
-        Ok(())
-    })();
-
-    let cleanup_result = cleanup_dev_smoke(&temp_dir, &mut host, host_reader.take());
-
-    match (run_result, cleanup_result) {
-        (Ok(()), Ok(())) => {}
-        (Err(run_err), Ok(())) => return Err(run_err),
-        (Ok(()), Err(cleanup_err)) => return Err(cleanup_err),
-        (Err(run_err), Err(cleanup_err)) => {
-            return Err(run_err.context(format!("cleanup failed: {cleanup_err:#}")));
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     println!("dev smoke completed successfully");
     Ok(())
@@ -154,7 +93,7 @@ pub(crate) async fn run_bench_flush(args: BenchFlushArgs) -> Result<()> {
     println!(
         "bench flush start: duration={}s side={} rate_hz={} runs={} flush_a_ms={} flush_b_ms={} dx={} dy={}",
         args.duration_secs,
-        side_arg(args.side),
+        args.side.as_str(),
         args.event_rate_hz,
         args.runs,
         args.flush_a_ms,
@@ -205,38 +144,90 @@ pub(crate) async fn run_bench_flush(args: BenchFlushArgs) -> Result<()> {
 }
 
 fn run_single_bench_flush_case(args: &BenchFlushArgs, flush_tick_ms: u64) -> Result<ProbeSummary> {
-    let temp_dir = std::env::temp_dir().join(format!("meow-bench-{}", Uuid::new_v4().simple()));
+    run_with_isolated_host(
+        "bench",
+        "bench state dir",
+        "failed to spawn host for flush benchmark",
+        &[
+            ("MEOW_BENCH_FLUSH", "1".to_string()),
+            ("MEOW_BENCH_SIDE", args.side.as_str().to_string()),
+            ("MEOW_BENCH_EVENT_RATE_HZ", args.event_rate_hz.to_string()),
+            ("MEOW_BENCH_DX", args.dx.to_string()),
+            ("MEOW_BENCH_DY", args.dy.to_string()),
+            ("MEOW_FLUSH_TICK_MS", flush_tick_ms.to_string()),
+        ],
+        |temp_dir, host_id, secret| {
+            let attach_output = Command::new(std::env::current_exe()?)
+                .arg("attach")
+                .arg(host_id)
+                .arg(secret)
+                .arg("--side")
+                .arg(args.side.as_str())
+                .arg("--probe-received")
+                .arg("--probe-summary-only")
+                .arg("--probe-duration-secs")
+                .arg(args.duration_secs.to_string())
+                .arg("--no-inject")
+                .env("MEOW_STATE_DIR", temp_dir)
+                .stdin(Stdio::null())
+                .stderr(Stdio::inherit())
+                .output()
+                .context("failed to run attach probe in flush benchmark")?;
+
+            let attach_stdout = String::from_utf8_lossy(&attach_output.stdout);
+            for line in attach_stdout.lines() {
+                println!("[attach] {line}");
+            }
+
+            if !attach_output.status.success() {
+                bail!(
+                    "flush benchmark attach probe failed with status {}",
+                    attach_output.status
+                );
+            }
+
+            parse_probe_summary(&attach_stdout)
+        },
+    )
+}
+
+fn run_with_isolated_host<T, F>(
+    dir_prefix: &str,
+    dir_label: &str,
+    spawn_error_context: &str,
+    host_env: &[(&str, String)],
+    action: F,
+) -> Result<T>
+where
+    F: FnOnce(&Path, &str, &str) -> Result<T>,
+{
+    let temp_dir =
+        std::env::temp_dir().join(format!("meow-{dir_prefix}-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&temp_dir)
         .with_context(|| format!("failed to create {}", temp_dir.display()))?;
 
-    println!("bench state dir: {}", temp_dir.display());
+    println!("{dir_label}: {}", temp_dir.display());
 
-    let mut host = match Command::new(std::env::current_exe()?)
-        .arg("host")
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("host")
         .env("MEOW_STATE_DIR", &temp_dir)
-        .env("MEOW_BENCH_FLUSH", "1")
-        .env("MEOW_BENCH_SIDE", side_arg(args.side))
-        .env("MEOW_BENCH_EVENT_RATE_HZ", args.event_rate_hz.to_string())
-        .env("MEOW_BENCH_DX", args.dx.to_string())
-        .env("MEOW_BENCH_DY", args.dy.to_string())
-        .env("MEOW_FLUSH_TICK_MS", flush_tick_ms.to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
+        .stderr(Stdio::inherit());
+    for (k, v) in host_env {
+        cmd.env(k, v);
+    }
+
+    let mut host = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             let _ = std::fs::remove_dir_all(&temp_dir);
-            return Err(err).context("failed to spawn host for flush benchmark");
+            return Err(err).context(spawn_error_context.to_string());
         }
     };
 
-    let host_stdout = match host.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = cleanup_dev_smoke(&temp_dir, &mut host, None);
-            return Err(anyhow!("host stdout not available"));
-        }
+    let Some(host_stdout) = host.stdout.take() else {
+        let _ = cleanup_dev_smoke(&temp_dir, &mut host, None);
+        return Err(anyhow!("host stdout not available"));
     };
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<(String, String)>(1);
@@ -245,66 +236,29 @@ fn run_single_bench_flush_case(args: &BenchFlushArgs, flush_tick_ms: u64) -> Res
         let mut endpoint_id = None;
         let mut secret = None;
         let mut sent_ready = false;
-        for line_result in reader.lines() {
-            match line_result {
-                Ok(line) => {
-                    println!("[host] {line}");
-                    if let Some(id) = line.strip_prefix("Host endpoint id: ") {
-                        endpoint_id = Some(id.trim().to_string());
-                    } else if let Some(s) = line.strip_prefix("Session secret: ") {
-                        secret = Some(s.trim().to_string());
-                    }
-                    if !sent_ready && let (Some(id), Some(secret)) = (&endpoint_id, &secret) {
-                        let _ = ready_tx.send((id.clone(), secret.clone()));
-                        sent_ready = true;
-                    }
-                }
-                Err(_) => break,
+        for line in reader.lines().map_while(Result::ok) {
+            println!("[host] {line}");
+            if let Some(id) = line.strip_prefix("Host endpoint id: ") {
+                endpoint_id = Some(id.trim().to_string());
+            } else if let Some(s) = line.strip_prefix("Session secret: ") {
+                secret = Some(s.trim().to_string());
+            }
+            if !sent_ready && let (Some(id), Some(secret)) = (&endpoint_id, &secret) {
+                let _ = ready_tx.send((id.clone(), secret.clone()));
+                sent_ready = true;
             }
         }
     }));
 
-    let run_result = (|| -> Result<ProbeSummary> {
-        let (host_id, secret) = ready_rx
-            .recv_timeout(Duration::from_secs(10))
-            .context("timed out waiting for host endpoint id and session secret")?;
-
-        let attach_output = Command::new(std::env::current_exe()?)
-            .arg("attach")
-            .arg(&host_id)
-            .arg(&secret)
-            .arg("--side")
-            .arg(side_arg(args.side))
-            .arg("--probe-received")
-            .arg("--probe-summary-only")
-            .arg("--probe-duration-secs")
-            .arg(args.duration_secs.to_string())
-            .arg("--no-inject")
-            .env("MEOW_STATE_DIR", &temp_dir)
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run attach probe in flush benchmark")?;
-
-        let attach_stdout = String::from_utf8_lossy(&attach_output.stdout);
-        for line in attach_stdout.lines() {
-            println!("[attach] {line}");
-        }
-
-        if !attach_output.status.success() {
-            bail!(
-                "flush benchmark attach probe failed with status {}",
-                attach_output.status
-            );
-        }
-
-        parse_probe_summary(&attach_stdout)
-    })();
+    let run_result = ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .context("timed out waiting for host endpoint id and session secret")
+        .and_then(|(host_id, secret)| action(&temp_dir, &host_id, &secret));
 
     let cleanup_result = cleanup_dev_smoke(&temp_dir, &mut host, host_reader.take());
 
     match (run_result, cleanup_result) {
-        (Ok(summary), Ok(())) => Ok(summary),
+        (Ok(value), Ok(())) => Ok(value),
         (Err(run_err), Ok(())) => Err(run_err),
         (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
         (Err(run_err), Err(cleanup_err)) => {
@@ -442,15 +396,6 @@ fn percent_change(base: f64, next: f64) -> f64 {
         return 0.0;
     }
     ((next - base) / base) * 100.0
-}
-
-fn side_arg(side: crate::model::Side) -> &'static str {
-    match side {
-        crate::model::Side::Left => "left",
-        crate::model::Side::Right => "right",
-        crate::model::Side::Up => "up",
-        crate::model::Side::Down => "down",
-    }
 }
 
 fn stop_host_process(state_dir: &Path, host: &mut std::process::Child) -> Result<()> {

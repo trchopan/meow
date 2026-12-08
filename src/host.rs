@@ -1,9 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -22,10 +19,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     cli::HostArgs,
     clipboard,
-    input::{
-        normalize_non_motion_event, parse_copy_file_chord, parse_detach_chord,
-        parse_directional_chord, parse_paste_chord, run_input_grab,
-    },
+    input::{HostEdgeConfig, normalize_non_motion_event, run_input_grab},
     ipc::{
         IpcCommand, apply_target_change, cleanup_stale_socket, ensure_pointer_restored,
         run_control_socket, send_ipc, switch_target_if_attached,
@@ -35,12 +29,12 @@ use crate::{
     macos_permissions::ensure_host_permissions_on_startup,
     model::{
         ActiveTarget, CapturedEvent, CapturedInput, HostState, PeerMessage,
-        PendingClipboardRequest, RemotePeer, RemotePointerMode, RuntimeStats, ScreenEdge, Side,
+        PendingClipboardRequest, RemotePeer, RemotePointerMode, ScreenEdge, Side,
     },
     presentation::print_host_ready,
     protocol::{
         ALPN, AuthRequest, AuthResponse, ClientToHostMessage, HostToClientMessage, KeyAction,
-        MAX_AUTH_MSG_SIZE, MAX_FEEDBACK_MSG_SIZE, MAX_FILE_MSG_SIZE, ModifierFlags, WireEvent,
+        MAX_AUTH_MSG_SIZE, MAX_CLIPBOARD_MSG_SIZE, MAX_FEEDBACK_MSG_SIZE, ModifierFlags, WireEvent,
         WireKey, read_framed_with_limit, write_framed,
     },
     state::{host_state_path, load_or_create_host_secret_key, load_or_create_host_state},
@@ -74,79 +68,24 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
     let endpoint_id = endpoint.id();
     let state_path = host_state_path()?;
     let persisted_state = load_or_create_host_state(endpoint_id)?;
+    let chords = persisted_state
+        .parse_chords()
+        .with_context(|| format!("in {}", state_path.display()))?;
     let secret = persisted_state.attach_secret;
-    let detach_chord = parse_detach_chord(&persisted_state.detach_key).with_context(|| {
-        format!(
-            "invalid detach_key {:?} in {}",
-            persisted_state.detach_key,
-            state_path.display()
-        )
-    })?;
-    let paste_chord = parse_paste_chord(&persisted_state.paste_key).with_context(|| {
-        format!(
-            "invalid paste_key {:?} in {}",
-            persisted_state.paste_key,
-            state_path.display()
-        )
-    })?;
-    let up_chord = parse_directional_chord(&persisted_state.up_key, "up_key", "ctrl+alt+cmd+k")?;
-    let down_chord =
-        parse_directional_chord(&persisted_state.down_key, "down_key", "ctrl+alt+cmd+j")?;
-    let left_chord =
-        parse_directional_chord(&persisted_state.left_key, "left_key", "ctrl+alt+cmd+h")?;
-    let right_chord =
-        parse_directional_chord(&persisted_state.right_key, "right_key", "ctrl+alt+cmd+l")?;
 
-    let active_target = Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8()));
-    let remote_pointer_mode = Arc::new(AtomicU8::new(persisted_state.remote_pointer_mode.to_u8()));
-    let pointer_lock_active = Arc::new(AtomicBool::new(false));
-    let pointer_hidden = Arc::new(AtomicBool::new(false));
-    let pinned_pointer_pos = Arc::new(Mutex::new(None));
-    let pointer_lock_recovery_running = Arc::new(AtomicBool::new(false));
-    let pointer_lock_recovery_target = Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8()));
-    let pointer_lock_recovery_generation = Arc::new(AtomicU64::new(0));
-    let pointer_tap_healthy = Arc::new(AtomicBool::new(false));
-    let remotes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-    let next_remote_generation = Arc::new(AtomicU64::new(1));
-    let pending_release_sides = Arc::new(AtomicU8::new(0));
-    let last_remote_target = Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8()));
-    let target_epoch = Arc::new(AtomicU64::new(0));
-    let next_clipboard_request = Arc::new(AtomicU64::new(1));
-    let pending_clipboard_request = Arc::new(Mutex::new(None));
     let transfer_registry = Arc::new(Mutex::new(HashMap::new()));
     let blob_runtime =
         crate::blob::BlobRuntime::start(endpoint.clone(), "host", Some(transfer_registry.clone()))
             .await?;
-    let runtime_stats = Arc::new(RuntimeStats::default());
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
-    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
     print_host_ready(&endpoint_id.to_string(), &secret);
 
-    let state = HostState {
-        blob_runtime: blob_runtime.clone(),
+    let state = HostState::new(
         endpoint_id,
-        active_target: active_target.clone(),
-        remote_pointer_mode: remote_pointer_mode.clone(),
-        pointer_lock_active: pointer_lock_active.clone(),
-        pointer_hidden: pointer_hidden.clone(),
-        pinned_pointer_pos: pinned_pointer_pos.clone(),
-        pointer_lock_recovery_running: pointer_lock_recovery_running.clone(),
-        pointer_lock_recovery_target: pointer_lock_recovery_target.clone(),
-        pointer_lock_recovery_generation: pointer_lock_recovery_generation.clone(),
-        pointer_tap_healthy: pointer_tap_healthy.clone(),
-        remotes: remotes.clone(),
-        next_remote_generation: next_remote_generation.clone(),
-        pending_release_sides: pending_release_sides.clone(),
-        last_remote_target: last_remote_target.clone(),
-        target_epoch: target_epoch.clone(),
-        next_clipboard_request: next_clipboard_request.clone(),
-        pending_clipboard_request: pending_clipboard_request.clone(),
-        transfer_registry: transfer_registry.clone(),
-        runtime_stats: runtime_stats.clone(),
-        shutdown_requested: shutdown_requested.clone(),
-        shutdown_notify: shutdown_notify.clone(),
-    };
+        persisted_state.remote_pointer_mode,
+        blob_runtime.clone(),
+        transfer_registry.clone(),
+    );
 
     let (input_tx, input_rx) = mpsc::channel::<CapturedInput>(captured_input_channel_capacity());
     let (directional_switch_tx, directional_switch_rx) = mpsc::unbounded_channel();
@@ -156,75 +95,37 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
         tokio::spawn(run_dev_synthetic_input(input_tx.clone(), state.clone()));
     } else {
         let mouse_delta_tx = input_tx.clone();
-
-        let input_active_target = active_target.clone();
-        let input_target_epoch = target_epoch.clone();
-        let input_pointer_lock_active = pointer_lock_active.clone();
-        let input_pointer_tap_healthy = pointer_tap_healthy.clone();
-        let input_pointer_hidden = pointer_hidden.clone();
-        let input_pinned_pointer_pos = pinned_pointer_pos.clone();
-        let input_pending_release_sides = pending_release_sides.clone();
-        let input_pending_clipboard_request = pending_clipboard_request.clone();
-        let input_detach_chord = detach_chord.clone();
-        let input_paste_chord = paste_chord.clone();
-        let input_copy_file_chord = parse_copy_file_chord(&persisted_state.copy_file_key)?;
-        let input_runtime_stats = runtime_stats.clone();
-        let input_edge_config =
-            crate::input::HostEdgeConfig::new(args.edge_zone_px, args.edge_dwell_ms);
+        let grab_state = state.clone();
+        let edge_config = HostEdgeConfig::new(args.edge_zone_px, args.edge_dwell_ms);
         std::thread::spawn(move || {
             if let Err(err) = run_input_grab(
                 input_tx,
-                input_runtime_stats,
-                input_active_target,
-                input_target_epoch,
-                input_pointer_lock_active,
-                input_pointer_tap_healthy,
-                input_pointer_hidden,
-                input_pinned_pointer_pos,
-                input_pending_release_sides,
-                input_pending_clipboard_request,
                 directional_switch_tx,
-                input_detach_chord,
-                input_paste_chord,
-                input_copy_file_chord,
-                up_chord,
-                down_chord,
-                left_chord,
-                right_chord,
-                input_edge_config,
+                grab_state,
+                chords,
+                edge_config,
             ) {
                 error!("input grab stopped: {err:#}");
             }
         });
 
-        let mouse_delta_active_target = active_target.clone();
-        let mouse_delta_pointer_lock_active = pointer_lock_active.clone();
-        let mouse_delta_pointer_hidden = pointer_hidden.clone();
-        let mouse_delta_pinned_pointer_pos = pinned_pointer_pos.clone();
-        let mouse_delta_pending_release_sides = pending_release_sides.clone();
-        let mouse_delta_runtime_stats = runtime_stats.clone();
-        let mouse_delta_pointer_tap_healthy = pointer_tap_healthy.clone();
-        let mouse_delta_shutdown_requested = shutdown_requested.clone();
+        let mouse_delta_state = state.clone();
         std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
             loop {
                 let result = run_macos_mouse_delta_capture(
                     mouse_delta_tx.clone(),
-                    mouse_delta_runtime_stats.clone(),
-                    mouse_delta_active_target.clone(),
-                    mouse_delta_pointer_lock_active.clone(),
-                    mouse_delta_pointer_hidden.clone(),
-                    mouse_delta_pinned_pointer_pos.clone(),
-                    mouse_delta_pending_release_sides.clone(),
-                    mouse_delta_pointer_tap_healthy.clone(),
+                    mouse_delta_state.clone(),
                 );
-                mouse_delta_pointer_tap_healthy.store(false, Ordering::Release);
+                mouse_delta_state
+                    .pointer_tap_healthy
+                    .store(false, Ordering::Release);
                 if let Err(err) = result {
                     error!("macOS mouse delta capture stopped: {err:#}");
                 } else {
                     warn!("macOS mouse delta capture run loop exited; restarting");
                 }
-                if mouse_delta_shutdown_requested.load(Ordering::Acquire) {
+                if mouse_delta_state.shutdown_requested.load(Ordering::Acquire) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -232,16 +133,7 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
 
             #[cfg(not(target_os = "macos"))]
             {
-                if let Err(err) = run_macos_mouse_delta_capture(
-                    mouse_delta_tx,
-                    mouse_delta_runtime_stats,
-                    mouse_delta_active_target,
-                    mouse_delta_pointer_lock_active,
-                    mouse_delta_pointer_hidden,
-                    mouse_delta_pinned_pointer_pos,
-                    mouse_delta_pending_release_sides,
-                    mouse_delta_pointer_tap_healthy,
-                ) {
+                if let Err(err) = run_macos_mouse_delta_capture(mouse_delta_tx, mouse_delta_state) {
                     error!("macOS mouse delta capture stopped: {err:#}");
                 }
             }
@@ -297,7 +189,7 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
     if !forward_completed {
         release_all_remote_inputs(&state).await;
     }
-    ensure_pointer_restored();
+    ensure_pointer_restored(&state);
     if let Err(err) = blob_runtime.shutdown().await {
         warn!("blob store shutdown failed: {err:#}");
     }
@@ -548,7 +440,7 @@ async fn run_client_feedback_loop(
     loop {
         let mut recv = connection.accept_uni().await?;
         let bytes = recv
-            .read_to_end(MAX_FILE_MSG_SIZE.max(MAX_FEEDBACK_MSG_SIZE))
+            .read_to_end(MAX_CLIPBOARD_MSG_SIZE.max(MAX_FEEDBACK_MSG_SIZE))
             .await?;
         let message: ClientToHostMessage = bincode::deserialize(&bytes)?;
         let is_current = {
@@ -641,7 +533,7 @@ async fn maybe_switch_to_local_on_edge(
         return;
     }
 
-    if !is_host_facing_edge(side, edge) {
+    if !edge.is_host_facing_for(side) {
         return;
     }
 
@@ -650,26 +542,6 @@ async fn maybe_switch_to_local_on_edge(
         "switched to local after host-facing edge {:?} from {:?} ({})",
         edge, side, peer_name
     );
-}
-
-fn is_host_facing_edge(side: Side, edge: ScreenEdge) -> bool {
-    matches!(
-        (side, edge),
-        (Side::Right, ScreenEdge::Left)
-            | (Side::Left, ScreenEdge::Right)
-            | (Side::Up, ScreenEdge::Down)
-            | (Side::Down, ScreenEdge::Up)
-    )
-}
-
-fn resolve_directional_target(active: ActiveTarget, requested: ActiveTarget) -> ActiveTarget {
-    match (active, requested) {
-        (ActiveTarget::Right, ActiveTarget::Left)
-        | (ActiveTarget::Left, ActiveTarget::Right)
-        | (ActiveTarget::Up, ActiveTarget::Down)
-        | (ActiveTarget::Down, ActiveTarget::Up) => ActiveTarget::Local,
-        _ => requested,
-    }
 }
 
 async fn run_forward_loop(
@@ -708,39 +580,39 @@ async fn run_forward_loop(
             }
             Some(target) = directional_switch_rx.recv() => {
                 let active = ActiveTarget::from_u8(state.active_target.load(Ordering::Acquire));
-                let target = resolve_directional_target(active, target);
+                let target = active.resolve_directional(target);
                 let response = crate::ipc::switch_target(&state, target).await;
                 if !response.ok {
                     warn!("directional shortcut failed: {}", response.message);
                 }
             }
-                    maybe_captured = rx.recv() => {
-                        let Some(captured) = maybe_captured else {
-                            flush_pending_relative(&state, &mut pending_relative).await;
-                            release_all_remote_inputs(&state).await;
-                            break;
-                        };
+            maybe_captured = rx.recv() => {
+                let Some(captured) = maybe_captured else {
+                    flush_pending_relative(&state, &mut pending_relative).await;
+                    release_all_remote_inputs(&state).await;
+                    break;
+                };
 
-                    let current_target = reconcile_target_transition(
-                        &state,
-                        &mut pending_relative,
-                        &mut modifier_flags,
-                        &mut pressed_keys,
-                    )
-                    .await;
-                    if is_stale_captured_target(captured.target, current_target) {
-                        debug!(
-                            "discarding input captured for stale target {} (current target {})",
-                            captured.target, current_target
-                        );
-                        continue;
-                    }
+                let current_target = reconcile_target_transition(
+                    &state,
+                    &mut pending_relative,
+                    &mut modifier_flags,
+                    &mut pressed_keys,
+                )
+                .await;
+                if is_stale_captured_target(captured.target, current_target) {
+                    debug!(
+                        "discarding input captured for stale target {} (current target {})",
+                        captured.target, current_target
+                    );
+                    continue;
+                }
 
-                    if let Some(side) = side_requiring_ordered_flush(&captured) {
-                        flush_relative_for_side(&state, &mut pending_relative, side).await;
-                    }
+                if let Some(side) = side_requiring_ordered_flush(&captured) {
+                    flush_relative_for_side(&state, &mut pending_relative, side).await;
+                }
 
-                    match captured.event {
+                match captured.event {
                     CapturedEvent::HostEdgeReached { edge } => {
                         maybe_switch_to_remote_on_host_edge(&state, edge).await;
                     }
@@ -754,14 +626,17 @@ async fn run_forward_loop(
                         let Some(side) = captured.target.to_side() else {
                             continue;
                         };
+                        let Some(wire_event) = wire_event_from_rdev(
+                            event,
+                            &mut modifier_flags,
+                            &mut pressed_keys,
+                            &mut layout,
+                        ) else {
+                            continue;
+                        };
                         let message = HostToClientMessage::Event {
                             seq: 0,
-                            event: wire_event_from_rdev(
-                                event,
-                                &mut modifier_flags,
-                                &mut pressed_keys,
-                                &mut layout,
-                            ),
+                            event: wire_event,
                         };
                         if !send_to_side(&state, side, message, false).await {
                             continue;
@@ -1030,15 +905,13 @@ async fn reconcile_target_transition(
 ) -> ActiveTarget {
     let current_target = ActiveTarget::from_u8(state.active_target.load(Ordering::Relaxed));
     let pending = state.pending_release_sides.swap(0, Ordering::AcqRel);
-    for side in [Side::Left, Side::Right, Side::Up, Side::Down] {
+    for side in Side::ALL {
         if pending & side.release_bit() != 0 {
             flush_relative_for_side(state, pending_relative, side).await;
             send_release_all_to_side(state, side).await;
         }
     }
     if pending != 0 {
-        // The remote no longer owns the host's previous key state. Do not carry
-        // stale modifiers into the next target after a lost release or detach.
         *modifier_flags = ModifierFlags::default();
         pressed_keys.clear();
     }
@@ -1172,8 +1045,8 @@ fn wire_event_from_rdev(
     modifiers: &mut ModifierFlags,
     pressed_keys: &mut HashSet<Key>,
     layout: &mut LayoutTranslator,
-) -> WireEvent {
-    match event {
+) -> Option<WireEvent> {
+    Some(match event {
         EventType::KeyPress(key) => {
             let action = if pressed_keys.insert(key) {
                 KeyAction::Down
@@ -1205,11 +1078,8 @@ fn wire_event_from_rdev(
             button: button_to_wire(button),
             pressed: false,
         },
-        EventType::MouseMove { x, y } => WireEvent::RelativeMotion {
-            dx: x.round() as i32,
-            dy: y.round() as i32,
-        },
-    }
+        EventType::MouseMove { .. } => return None,
+    })
 }
 
 fn update_modifier_flags(flags: &mut ModifierFlags, key: Key, down: bool) {
@@ -1304,7 +1174,7 @@ async fn send_release_request(peer: &RemotePeer, message: HostToClientMessage) -
 }
 
 async fn release_all_remote_inputs(state: &HostState) {
-    for side in [Side::Left, Side::Right, Side::Up, Side::Down] {
+    for side in Side::ALL {
         send_release_all_to_side(state, side).await;
     }
 }
@@ -1320,22 +1190,12 @@ async fn maybe_switch_to_remote_on_host_edge(state: &HostState, edge: ScreenEdge
         return;
     }
 
-    let side = side_from_edge(edge);
-
+    let side = Side::from(edge);
     switch_target_if_attached(state, ActiveTarget::from(side), "host edge reached").await;
 }
 
 fn saturating_add_i32(lhs: i32, rhs: i32) -> i32 {
     lhs.saturating_add(rhs)
-}
-
-fn side_from_edge(edge: ScreenEdge) -> Side {
-    match edge {
-        ScreenEdge::Left => Side::Left,
-        ScreenEdge::Right => Side::Right,
-        ScreenEdge::Up => Side::Up,
-        ScreenEdge::Down => Side::Down,
-    }
 }
 
 fn dev_smoke_enabled() -> bool {
@@ -1387,8 +1247,8 @@ fn peer_writer_channel_capacity() -> usize {
         .unwrap_or(2048)
 }
 
-fn dev_smoke_side() -> Side {
-    match std::env::var("MEOW_DEV_SIDE") {
+fn env_side(var_name: &str) -> Side {
+    match std::env::var(var_name) {
         Ok(v) if v.eq_ignore_ascii_case("left") => Side::Left,
         Ok(v) if v.eq_ignore_ascii_case("up") => Side::Up,
         Ok(v) if v.eq_ignore_ascii_case("down") => Side::Down,
@@ -1399,7 +1259,7 @@ fn dev_smoke_side() -> Side {
 async fn run_dev_synthetic_input(tx: mpsc::Sender<CapturedInput>, state: HostState) {
     use tokio::time::{Duration, sleep};
 
-    let side = dev_smoke_side();
+    let side = env_side("MEOW_DEV_SIDE");
     info!("dev smoke synthetic input active for side {:?}", side);
 
     let mut seq_idx: u64 = 0;
@@ -1439,15 +1299,6 @@ async fn run_dev_synthetic_input(tx: mpsc::Sender<CapturedInput>, state: HostSta
     }
 }
 
-fn bench_side() -> Side {
-    match std::env::var("MEOW_BENCH_SIDE") {
-        Ok(v) if v.eq_ignore_ascii_case("left") => Side::Left,
-        Ok(v) if v.eq_ignore_ascii_case("up") => Side::Up,
-        Ok(v) if v.eq_ignore_ascii_case("down") => Side::Down,
-        _ => Side::Right,
-    }
-}
-
 fn bench_event_rate_hz() -> u64 {
     std::env::var("MEOW_BENCH_EVENT_RATE_HZ")
         .ok()
@@ -1466,7 +1317,7 @@ fn bench_axis_delta(var_name: &str, default: i32) -> i32 {
 async fn run_bench_synthetic_input(tx: mpsc::Sender<CapturedInput>, state: HostState) {
     use tokio::time::{Duration, sleep};
 
-    let side = bench_side();
+    let side = env_side("MEOW_BENCH_SIDE");
     let event_rate_hz = bench_event_rate_hz();
     let interval = Duration::from_nanos((1_000_000_000u64 / event_rate_hz).max(1));
     let dx = bench_axis_delta("MEOW_BENCH_DX", 3);
@@ -1515,43 +1366,22 @@ fn should_initialize_synthetic_target(attached: bool, initialized: bool) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::Notify;
 
-    fn test_forward_state(side: Side, input_tx: mpsc::Sender<PeerMessage>) -> HostState {
-        HostState {
-            blob_runtime: crate::blob::BlobRuntime::disabled(),
-            endpoint_id: iroh::EndpointId::from(iroh::SecretKey::generate().public()),
-            active_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
-            remote_pointer_mode: Arc::new(AtomicU8::new(RemotePointerMode::EdgeToEdge.to_u8())),
-            pointer_lock_active: Arc::new(AtomicBool::new(false)),
-            pointer_hidden: Arc::new(AtomicBool::new(false)),
-            pinned_pointer_pos: Arc::new(Mutex::new(None)),
-            pointer_lock_recovery_running: Arc::new(AtomicBool::new(false)),
-            pointer_lock_recovery_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
-            pointer_lock_recovery_generation: Arc::new(AtomicU64::new(0)),
-            pointer_tap_healthy: Arc::new(AtomicBool::new(false)),
-            remotes: Arc::new(tokio::sync::RwLock::new(HashMap::from([(
-                side,
-                RemotePeer {
-                    input_tx,
-                    next_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    connection: None,
-                    remote_id: iroh::EndpointId::from(iroh::SecretKey::generate().public()),
-                    generation: 1,
-                    name: "test-peer".to_string(),
-                },
-            )]))),
-            next_remote_generation: Arc::new(AtomicU64::new(2)),
-            pending_release_sides: Arc::new(AtomicU8::new(0)),
-            last_remote_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
-            target_epoch: Arc::new(AtomicU64::new(0)),
-            next_clipboard_request: Arc::new(AtomicU64::new(1)),
-            pending_clipboard_request: Arc::new(Mutex::new(None)),
-            transfer_registry: Arc::new(Mutex::new(HashMap::new())),
-            runtime_stats: Arc::new(RuntimeStats::default()),
-            shutdown_requested: Arc::new(AtomicBool::new(false)),
-            shutdown_notify: Arc::new(Notify::new()),
-        }
+    async fn test_forward_state(side: Side, input_tx: mpsc::Sender<PeerMessage>) -> HostState {
+        let state = HostState::new_for_test();
+        state.next_remote_generation.store(2, Ordering::Relaxed);
+        state.remotes.write().await.insert(
+            side,
+            RemotePeer {
+                input_tx,
+                next_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                connection: None,
+                remote_id: iroh::EndpointId::from(iroh::SecretKey::generate().public()),
+                generation: 1,
+                name: "test-peer".to_string(),
+            },
+        );
+        state
     }
 
     #[test]
@@ -1702,30 +1532,30 @@ mod tests {
 
     #[test]
     fn host_facing_edge_matches_layout() {
-        assert!(is_host_facing_edge(Side::Right, ScreenEdge::Left));
-        assert!(is_host_facing_edge(Side::Left, ScreenEdge::Right));
-        assert!(is_host_facing_edge(Side::Up, ScreenEdge::Down));
-        assert!(is_host_facing_edge(Side::Down, ScreenEdge::Up));
-        assert!(!is_host_facing_edge(Side::Right, ScreenEdge::Right));
-        assert!(!is_host_facing_edge(Side::Up, ScreenEdge::Up));
+        assert!(ScreenEdge::Left.is_host_facing_for(Side::Right));
+        assert!(ScreenEdge::Right.is_host_facing_for(Side::Left));
+        assert!(ScreenEdge::Down.is_host_facing_for(Side::Up));
+        assert!(ScreenEdge::Up.is_host_facing_for(Side::Down));
+        assert!(!ScreenEdge::Right.is_host_facing_for(Side::Right));
+        assert!(!ScreenEdge::Up.is_host_facing_for(Side::Up));
     }
 
     #[test]
     fn opposite_directional_shortcut_returns_to_local() {
         assert_eq!(
-            resolve_directional_target(ActiveTarget::Right, ActiveTarget::Left),
+            ActiveTarget::Right.resolve_directional(ActiveTarget::Left),
             ActiveTarget::Local
         );
         assert_eq!(
-            resolve_directional_target(ActiveTarget::Left, ActiveTarget::Right),
+            ActiveTarget::Left.resolve_directional(ActiveTarget::Right),
             ActiveTarget::Local
         );
         assert_eq!(
-            resolve_directional_target(ActiveTarget::Up, ActiveTarget::Down),
+            ActiveTarget::Up.resolve_directional(ActiveTarget::Down),
             ActiveTarget::Local
         );
         assert_eq!(
-            resolve_directional_target(ActiveTarget::Down, ActiveTarget::Up),
+            ActiveTarget::Down.resolve_directional(ActiveTarget::Up),
             ActiveTarget::Local
         );
     }
@@ -1733,15 +1563,15 @@ mod tests {
     #[test]
     fn directional_shortcut_keeps_requested_target_when_not_opposite() {
         assert_eq!(
-            resolve_directional_target(ActiveTarget::Local, ActiveTarget::Right),
+            ActiveTarget::Local.resolve_directional(ActiveTarget::Right),
             ActiveTarget::Right
         );
         assert_eq!(
-            resolve_directional_target(ActiveTarget::Right, ActiveTarget::Right),
+            ActiveTarget::Right.resolve_directional(ActiveTarget::Right),
             ActiveTarget::Right
         );
         assert_eq!(
-            resolve_directional_target(ActiveTarget::Right, ActiveTarget::Up),
+            ActiveTarget::Right.resolve_directional(ActiveTarget::Up),
             ActiveTarget::Up
         );
     }
@@ -1817,10 +1647,10 @@ mod tests {
 
     #[test]
     fn screen_edge_maps_to_side() {
-        assert_eq!(side_from_edge(ScreenEdge::Left), Side::Left);
-        assert_eq!(side_from_edge(ScreenEdge::Right), Side::Right);
-        assert_eq!(side_from_edge(ScreenEdge::Up), Side::Up);
-        assert_eq!(side_from_edge(ScreenEdge::Down), Side::Down);
+        assert_eq!(Side::from(ScreenEdge::Left), Side::Left);
+        assert_eq!(Side::from(ScreenEdge::Right), Side::Right);
+        assert_eq!(Side::from(ScreenEdge::Up), Side::Up);
+        assert_eq!(Side::from(ScreenEdge::Down), Side::Down);
     }
 
     #[test]
@@ -1850,14 +1680,14 @@ mod tests {
         );
         assert!(matches!(
             press,
-            WireEvent::Key {
+            Some(WireEvent::Key {
                 action: KeyAction::Down,
                 modifiers: ModifierFlags {
                     left_control: true,
                     ..
                 },
                 ..
-            }
+            })
         ));
 
         let release = wire_event_from_rdev(
@@ -1868,14 +1698,14 @@ mod tests {
         );
         assert!(matches!(
             release,
-            WireEvent::Key {
+            Some(WireEvent::Key {
                 action: KeyAction::Up,
                 modifiers: ModifierFlags {
                     left_control: false,
                     ..
                 },
                 ..
-            }
+            })
         ));
         assert!(pressed_keys.is_empty());
         assert_eq!(modifiers, ModifierFlags::default());
@@ -1935,7 +1765,7 @@ mod tests {
     #[tokio::test]
     async fn transition_flushes_motion_before_release_all() {
         let (input_tx, mut input_rx) = mpsc::channel(4);
-        let state = test_forward_state(Side::Right, input_tx);
+        let state = test_forward_state(Side::Right, input_tx).await;
         let order_task = tokio::spawn(async move {
             assert!(matches!(
                 input_rx.recv().await,
@@ -1982,7 +1812,7 @@ mod tests {
     async fn closed_writer_records_release_recovery_and_returns_local() {
         let (input_tx, input_rx) = mpsc::channel(1);
         drop(input_rx);
-        let state = test_forward_state(Side::Right, input_tx);
+        let state = test_forward_state(Side::Right, input_tx).await;
         state
             .active_target
             .store(ActiveTarget::Right.to_u8(), Ordering::Release);

@@ -3,8 +3,6 @@ use anyhow::Result;
 #[cfg(target_os = "macos")]
 mod imp {
     use anyhow::{Result, anyhow};
-    use core_graphics::event::CGEvent;
-    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::{display::CGDisplay, geometry::CGPoint};
 
     pub(crate) fn set_pointer_dissociation(enabled: bool) -> Result<()> {
@@ -23,11 +21,7 @@ mod imp {
     }
 
     pub(crate) fn current_pointer_position() -> Result<(f64, f64)> {
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            .map_err(|_| anyhow!("failed to create CGEventSource"))?;
-        let event = CGEvent::new(source).map_err(|_| anyhow!("failed to create CGEvent"))?;
-        let location = event.location();
-        Ok((location.x, location.y))
+        crate::display::pointer_location()
     }
 
     pub(crate) fn set_pointer_visible(visible: bool) -> Result<()> {

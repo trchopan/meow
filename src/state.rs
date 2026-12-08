@@ -10,15 +10,28 @@ use rand::{Rng, distributions::Alphanumeric, thread_rng};
 use serde::{Deserialize, Serialize};
 
 use crate::input::{
-    default_copy_file_key, default_detach_key, default_down_key, default_left_key,
-    default_paste_key, default_right_key, default_up_key, parse_copy_file_chord,
-    parse_detach_chord, parse_directional_chord, parse_paste_chord,
+    DEFAULT_COPY_FILE_KEY, DEFAULT_DETACH_KEY, DEFAULT_DOWN_KEY, DEFAULT_LEFT_KEY,
+    DEFAULT_PASTE_KEY, DEFAULT_RIGHT_KEY, DEFAULT_UP_KEY, DetachChord, default_copy_file_key,
+    default_detach_key, default_down_key, default_left_key, default_paste_key, default_right_key,
+    default_up_key, parse_copy_file_chord, parse_detach_chord, parse_directional_chord,
+    parse_paste_chord,
 };
 use crate::model::{RemotePointerMode, Side};
 use crate::presentation::{print_identity_reset_complete, print_rotate_secret_complete};
 
 fn default_remote_pointer_mode() -> RemotePointerMode {
     RemotePointerMode::EdgeToEdge
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ShortcutChords {
+    pub(crate) detach: DetachChord,
+    pub(crate) paste: DetachChord,
+    pub(crate) copy_file: DetachChord,
+    pub(crate) up: DetachChord,
+    pub(crate) down: DetachChord,
+    pub(crate) left: DetachChord,
+    pub(crate) right: DetachChord,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -29,14 +42,61 @@ pub(crate) struct PersistedHostState {
     pub(crate) detach_key: String,
     #[serde(default = "default_remote_pointer_mode")]
     pub(crate) remote_pointer_mode: RemotePointerMode,
-    #[serde(alias = "clipboard_key")]
     pub(crate) paste_key: String,
-    #[serde(default = "default_copy_file_key")]
     pub(crate) copy_file_key: String,
     pub(crate) up_key: String,
     pub(crate) down_key: String,
     pub(crate) left_key: String,
     pub(crate) right_key: String,
+}
+
+impl PersistedHostState {
+    pub(crate) fn parse_chords(&self) -> Result<ShortcutChords> {
+        let detach = parse_detach_chord(&self.detach_key)
+            .with_context(|| format!("invalid detach_key {:?}", self.detach_key))?;
+        let paste = parse_paste_chord(&self.paste_key)
+            .with_context(|| format!("invalid paste_key {:?}", self.paste_key))?;
+        let copy_file = parse_copy_file_chord(&self.copy_file_key)
+            .with_context(|| format!("invalid copy_file_key {:?}", self.copy_file_key))?;
+        let up = parse_directional_chord(&self.up_key, "up_key", DEFAULT_UP_KEY)
+            .with_context(|| format!("invalid up_key {:?}", self.up_key))?;
+        let down = parse_directional_chord(&self.down_key, "down_key", DEFAULT_DOWN_KEY)
+            .with_context(|| format!("invalid down_key {:?}", self.down_key))?;
+        let left = parse_directional_chord(&self.left_key, "left_key", DEFAULT_LEFT_KEY)
+            .with_context(|| format!("invalid left_key {:?}", self.left_key))?;
+        let right = parse_directional_chord(&self.right_key, "right_key", DEFAULT_RIGHT_KEY)
+            .with_context(|| format!("invalid right_key {:?}", self.right_key))?;
+
+        let shortcuts = [
+            ("detach_key", &detach),
+            ("paste_key", &paste),
+            ("copy_file_key", &copy_file),
+            ("up_key", &up),
+            ("down_key", &down),
+            ("left_key", &left),
+            ("right_key", &right),
+        ];
+        for (index, (name, chord)) in shortcuts.iter().enumerate() {
+            for (other_name, other_chord) in shortcuts.iter().skip(index + 1) {
+                if chord.key == other_chord.key
+                    && (modifiers_are_subset(chord, other_chord)
+                        || modifiers_are_subset(other_chord, chord))
+                {
+                    bail!("shortcut conflict: {name} and {other_name}");
+                }
+            }
+        }
+
+        Ok(ShortcutChords {
+            detach,
+            paste,
+            copy_file,
+            up,
+            down,
+            left,
+            right,
+        })
+    }
 }
 
 pub(crate) fn app_data_dir() -> Result<PathBuf> {
@@ -139,20 +199,11 @@ impl ClientAttachLock {
         let app_dir = app_data_dir()?;
         fs::create_dir_all(&app_dir)
             .with_context(|| format!("failed to create {}", app_dir.display()))?;
-        let path = app_dir.join(format!("attach-{}-{}.lock", host_id, side_name(side)));
+        let path = app_dir.join(format!("attach-{}-{}.lock", host_id, side.as_str()));
         Ok(Self {
             _lock: AdvisoryFileLock::acquire(&path)
                 .with_context(|| format!("already attached to this host as {side:?}"))?,
         })
-    }
-}
-
-fn side_name(side: Side) -> &'static str {
-    match side {
-        Side::Left => "left",
-        Side::Right => "right",
-        Side::Up => "up",
-        Side::Down => "down",
     }
 }
 
@@ -236,33 +287,10 @@ pub(crate) fn load_or_create_host_state(endpoint_id: EndpointId) -> Result<Persi
         let state: PersistedHostState = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse {}", state_path.display()))?;
         let (state, repaired) = repair_host_state_for_endpoint(state, endpoint_id);
-        parse_detach_chord(&state.detach_key).with_context(|| {
-            format!(
-                "invalid detach_key {:?} in {}",
-                state.detach_key,
-                state_path.display()
-            )
-        })?;
-        for (name, value) in [
-            ("up_key", &state.up_key),
-            ("down_key", &state.down_key),
-            ("left_key", &state.left_key),
-            ("right_key", &state.right_key),
-        ] {
-            parse_directional_chord(value, name, value).with_context(|| {
-                format!("invalid {name} {:?} in {}", value, state_path.display())
-            })?;
-        }
-        validate_shortcut_conflicts(&state)?;
-        let changed = repaired;
-        parse_paste_chord(&state.paste_key).with_context(|| {
-            format!(
-                "invalid paste_key {:?} in {}",
-                state.paste_key,
-                state_path.display()
-            )
-        })?;
-        if changed {
+        state
+            .parse_chords()
+            .with_context(|| format!("in {}", state_path.display()))?;
+        if repaired {
             write_host_state_file(&state_path, &state)?;
         }
         return Ok(state);
@@ -285,45 +313,7 @@ pub(crate) fn load_or_create_host_state(endpoint_id: EndpointId) -> Result<Persi
     Ok(state)
 }
 
-fn validate_shortcut_conflicts(state: &PersistedHostState) -> Result<()> {
-    let shortcuts = [
-        ("detach_key", parse_detach_chord(&state.detach_key)?),
-        ("paste_key", parse_paste_chord(&state.paste_key)?),
-        (
-            "copy_file_key",
-            parse_copy_file_chord(&state.copy_file_key)?,
-        ),
-        (
-            "up_key",
-            parse_directional_chord(&state.up_key, "up_key", &state.up_key)?,
-        ),
-        (
-            "down_key",
-            parse_directional_chord(&state.down_key, "down_key", &state.down_key)?,
-        ),
-        (
-            "left_key",
-            parse_directional_chord(&state.left_key, "left_key", &state.left_key)?,
-        ),
-        (
-            "right_key",
-            parse_directional_chord(&state.right_key, "right_key", &state.right_key)?,
-        ),
-    ];
-    for (index, (name, chord)) in shortcuts.iter().enumerate() {
-        for (other_name, other_chord) in shortcuts.iter().skip(index + 1) {
-            if chord.key == other_chord.key
-                && (modifiers_are_subset(chord, other_chord)
-                    || modifiers_are_subset(other_chord, chord))
-            {
-                bail!("shortcut conflict: {name} and {other_name}");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn modifiers_are_subset(a: &crate::input::DetachChord, b: &crate::input::DetachChord) -> bool {
+fn modifiers_are_subset(a: &DetachChord, b: &DetachChord) -> bool {
     (!a.ctrl || b.ctrl) && (!a.alt || b.alt) && (!a.meta || b.meta) && (!a.shift || b.shift)
 }
 
@@ -342,32 +332,20 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
     let write_result: Result<()> = (|| {
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temp_path)
-                .with_context(|| format!("failed to create {}", temp_path.display()))?;
-            file.write_all(bytes)
-                .with_context(|| format!("failed to write {}", temp_path.display()))?;
-            file.sync_all()
-                .with_context(|| format!("failed to sync {}", temp_path.display()))?;
-        }
+        use std::os::unix::fs::OpenOptionsExt;
 
-        #[cfg(not(unix))]
-        {
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temp_path)
-                .with_context(|| format!("failed to create {}", temp_path.display()))?;
-            file.write_all(bytes)
-                .with_context(|| format!("failed to write {}", temp_path.display()))?;
-            file.sync_all()
-                .with_context(|| format!("failed to sync {}", temp_path.display()))?;
-        }
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+
+        let mut file = options
+            .open(&temp_path)
+            .with_context(|| format!("failed to create {}", temp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", temp_path.display()))?;
 
         fs::rename(&temp_path, path)
             .with_context(|| format!("failed to replace {}", path.display()))?;
@@ -424,28 +402,17 @@ fn repair_host_state_for_endpoint(
         changed = true;
     }
 
-    if state.detach_key.trim().is_empty() {
-        state.detach_key = default_detach_key();
-        changed = true;
-    }
-
-    if state.paste_key.trim().is_empty() {
-        state.paste_key = default_paste_key();
-        changed = true;
-    }
-    if state.copy_file_key.trim().is_empty() {
-        state.copy_file_key = default_copy_file_key();
-        changed = true;
-    }
-
     for (value, default) in [
-        (&mut state.up_key, default_up_key()),
-        (&mut state.down_key, default_down_key()),
-        (&mut state.left_key, default_left_key()),
-        (&mut state.right_key, default_right_key()),
+        (&mut state.detach_key, DEFAULT_DETACH_KEY),
+        (&mut state.paste_key, DEFAULT_PASTE_KEY),
+        (&mut state.copy_file_key, DEFAULT_COPY_FILE_KEY),
+        (&mut state.up_key, DEFAULT_UP_KEY),
+        (&mut state.down_key, DEFAULT_DOWN_KEY),
+        (&mut state.left_key, DEFAULT_LEFT_KEY),
+        (&mut state.right_key, DEFAULT_RIGHT_KEY),
     ] {
         if value.trim().is_empty() {
-            *value = default;
+            *value = default.to_string();
             changed = true;
         }
     }
@@ -564,7 +531,7 @@ mod tests {
             right_key: "ctrl+alt+cmd+right".to_string(),
         };
 
-        let err = validate_shortcut_conflicts(&state).expect_err("conflict should fail");
+        let err = state.parse_chords().expect_err("conflict should fail");
         assert!(err.to_string().contains("left_key and right_key"));
     }
 

@@ -11,15 +11,11 @@ use clap::ValueEnum;
 use iroh::EndpointId;
 use rdev::EventType;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, RwLock, mpsc};
 
 use crate::protocol::HostToClientMessage;
 
-pub(crate) static TARGET_TRANSITION_LOCK: Mutex<()> = Mutex::new(());
-
-pub(crate) type TransferRegistry =
-    Arc<Mutex<std::collections::HashMap<String, crate::transfer::TransferGrant>>>;
+pub(crate) type TransferRegistry = Arc<Mutex<HashMap<String, crate::transfer::TransferGrant>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +27,17 @@ pub(crate) enum Side {
 }
 
 impl Side {
+    pub(crate) const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Up, Self::Down];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+
     pub(crate) fn release_bit(self) -> u8 {
         match self {
             Self::Left => 1 << 0,
@@ -39,13 +46,26 @@ impl Side {
             Self::Down => 1 << 3,
         }
     }
+
+    pub(crate) fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Up => Self::Down,
+            Self::Down => Self::Up,
+        }
+    }
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RemotePointerMode {
-    #[serde(alias = "return_on_edge")]
-    #[value(alias = "return-on-edge")]
     EdgeToEdge,
     Confine,
 }
@@ -83,6 +103,34 @@ pub(crate) enum ScreenEdge {
     Right,
     Up,
     Down,
+}
+
+impl ScreenEdge {
+    pub(crate) fn is_host_facing_for(self, side: Side) -> bool {
+        Side::from(self) == side.opposite()
+    }
+}
+
+impl From<Side> for ScreenEdge {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Left => Self::Left,
+            Side::Right => Self::Right,
+            Side::Up => Self::Up,
+            Side::Down => Self::Down,
+        }
+    }
+}
+
+impl From<ScreenEdge> for Side {
+    fn from(edge: ScreenEdge) -> Self {
+        match edge {
+            ScreenEdge::Left => Self::Left,
+            ScreenEdge::Right => Self::Right,
+            ScreenEdge::Up => Self::Up,
+            ScreenEdge::Down => Self::Down,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +173,16 @@ impl ActiveTarget {
             Self::Down => Some(Side::Down),
         }
     }
+
+    pub(crate) fn resolve_directional(self, requested: Self) -> Self {
+        if let (Some(active_side), Some(requested_side)) = (self.to_side(), requested.to_side())
+            && active_side.opposite() == requested_side
+        {
+            Self::Local
+        } else {
+            requested
+        }
+    }
 }
 
 impl From<Side> for ActiveTarget {
@@ -140,14 +198,10 @@ impl From<Side> for ActiveTarget {
 
 impl fmt::Display for ActiveTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Local => "local",
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Up => "up",
-            Self::Down => "down",
-        };
-        write!(f, "{s}")
+        match self.to_side() {
+            Some(side) => write!(f, "{side}"),
+            None => f.write_str("local"),
+        }
     }
 }
 
@@ -187,6 +241,7 @@ pub(crate) struct PeerMessage {
 pub(crate) struct HostState {
     pub(crate) blob_runtime: Arc<crate::blob::BlobRuntime>,
     pub(crate) endpoint_id: EndpointId,
+    pub(crate) transition_lock: Arc<Mutex<()>>,
     pub(crate) active_target: Arc<AtomicU8>,
     pub(crate) remote_pointer_mode: Arc<AtomicU8>,
     pub(crate) pointer_lock_active: Arc<AtomicBool>,
@@ -206,7 +261,52 @@ pub(crate) struct HostState {
     pub(crate) transfer_registry: TransferRegistry,
     pub(crate) runtime_stats: Arc<RuntimeStats>,
     pub(crate) shutdown_requested: Arc<AtomicBool>,
-    pub(crate) shutdown_notify: Arc<tokio::sync::Notify>,
+    pub(crate) shutdown_notify: Arc<Notify>,
+}
+
+impl HostState {
+    pub(crate) fn new(
+        endpoint_id: EndpointId,
+        remote_pointer_mode: RemotePointerMode,
+        blob_runtime: Arc<crate::blob::BlobRuntime>,
+        transfer_registry: TransferRegistry,
+    ) -> Self {
+        Self {
+            blob_runtime,
+            endpoint_id,
+            transition_lock: Arc::new(Mutex::new(())),
+            active_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
+            remote_pointer_mode: Arc::new(AtomicU8::new(remote_pointer_mode.to_u8())),
+            pointer_lock_active: Arc::new(AtomicBool::new(false)),
+            pointer_hidden: Arc::new(AtomicBool::new(false)),
+            pinned_pointer_pos: Arc::new(Mutex::new(None)),
+            pointer_lock_recovery_running: Arc::new(AtomicBool::new(false)),
+            pointer_lock_recovery_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
+            pointer_lock_recovery_generation: Arc::new(AtomicU64::new(0)),
+            pointer_tap_healthy: Arc::new(AtomicBool::new(false)),
+            remotes: Arc::new(RwLock::new(HashMap::new())),
+            next_remote_generation: Arc::new(AtomicU64::new(1)),
+            pending_release_sides: Arc::new(AtomicU8::new(0)),
+            last_remote_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
+            target_epoch: Arc::new(AtomicU64::new(0)),
+            next_clipboard_request: Arc::new(AtomicU64::new(1)),
+            pending_clipboard_request: Arc::new(Mutex::new(None)),
+            transfer_registry,
+            runtime_stats: Arc::new(RuntimeStats::default()),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::new(
+            EndpointId::from(iroh::SecretKey::generate().public()),
+            RemotePointerMode::EdgeToEdge,
+            crate::blob::BlobRuntime::disabled(),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

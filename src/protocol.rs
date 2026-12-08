@@ -6,10 +6,10 @@ use crate::model::{ScreenEdge, Side};
 
 pub(crate) const ALPN: &[u8] = b"meow/remote-input/4";
 pub(crate) const MAX_AUTH_MSG_SIZE: usize = 16 * 1024;
+pub(crate) const MAX_TRANSFER_FRAME_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_INPUT_MSG_SIZE: usize = 64 * 1024;
 pub(crate) const MAX_FEEDBACK_MSG_SIZE: usize = 4 * 1024;
-pub(crate) const FILE_CHUNK_SIZE: usize = 1024 * 1024;
-pub(crate) const MAX_FILE_MSG_SIZE: usize = FILE_CHUNK_SIZE + 1024;
+pub(crate) const MAX_CLIPBOARD_MSG_SIZE: usize = 1024 * 1024 + 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct AuthRequest {
@@ -66,16 +66,9 @@ pub(crate) enum WireEvent {
         key: WireKey,
         modifiers: ModifierFlags,
     },
-    ModifierChanged {
-        modifiers: ModifierFlags,
-    },
     MouseButton {
         button: u8,
         pressed: bool,
-    },
-    RelativeMotion {
-        dx: i32,
-        dy: i32,
     },
     Wheel {
         delta_x: i64,
@@ -102,8 +95,8 @@ pub(crate) async fn send_client_feedback(
     message: &ClientToHostMessage,
 ) -> Result<()> {
     let bytes = bincode::serialize(message)?;
-    if bytes.len() > MAX_FILE_MSG_SIZE {
-        bail!("clipboard file message is too large");
+    if bytes.len() > MAX_CLIPBOARD_MSG_SIZE {
+        bail!("clipboard feedback message is too large");
     }
     let mut send = connection.open_uni().await?;
     send.write_all(&bytes).await?;
@@ -115,10 +108,16 @@ pub(crate) async fn write_framed<T: Serialize>(
     stream: &mut iroh::endpoint::SendStream,
     value: &T,
 ) -> Result<()> {
+    write_framed_with_limit(stream, value, MAX_CLIPBOARD_MSG_SIZE).await
+}
+
+pub(crate) async fn write_framed_with_limit<T: Serialize>(
+    stream: &mut iroh::endpoint::SendStream,
+    value: &T,
+    max_size: usize,
+) -> Result<()> {
     let bytes = bincode::serialize(value)?;
-    if bytes.len() > MAX_FILE_MSG_SIZE {
-        bail!("framed message is too large");
-    }
+    ensure_frame_len(bytes.len(), max_size)?;
     let len = bytes.len() as u32;
     stream.write_all(&len.to_be_bytes()).await?;
     stream.write_all(&bytes).await?;
@@ -128,7 +127,7 @@ pub(crate) async fn write_framed<T: Serialize>(
 pub(crate) async fn read_framed_with_clipboard_size<T: for<'de> Deserialize<'de>>(
     stream: &mut iroh::endpoint::RecvStream,
 ) -> Result<(T, usize)> {
-    read_framed_with_size_limit(stream, MAX_FILE_MSG_SIZE.max(MAX_INPUT_MSG_SIZE)).await
+    read_framed_with_size_limit(stream, MAX_CLIPBOARD_MSG_SIZE.max(MAX_INPUT_MSG_SIZE)).await
 }
 
 pub(crate) async fn read_framed_with_limit<T: for<'de> Deserialize<'de>>(
@@ -184,17 +183,15 @@ mod tests {
 
     #[test]
     fn wire_message_round_trip_serde() {
-        let msg = HostToClientMessage::Event {
+        let msg = HostToClientMessage::RelativeMotion {
             seq: 7,
-            event: WireEvent::RelativeMotion { dx: -42, dy: 17 },
+            dx: -42,
+            dy: 17,
         };
         let bytes = bincode::serialize(&msg).expect("serialize");
         let round_trip: HostToClientMessage = bincode::deserialize(&bytes).expect("deserialize");
         match round_trip {
-            HostToClientMessage::Event {
-                seq,
-                event: WireEvent::RelativeMotion { dx, dy },
-            } => {
+            HostToClientMessage::RelativeMotion { seq, dx, dy } => {
                 assert_eq!(seq, 7);
                 assert_eq!(dx, -42);
                 assert_eq!(dy, 17);
@@ -286,17 +283,10 @@ mod tests {
                 },
                 modifiers: ModifierFlags::default(),
             },
-            WireEvent::ModifierChanged {
-                modifiers: ModifierFlags {
-                    left_shift: true,
-                    ..ModifierFlags::default()
-                },
-            },
             WireEvent::MouseButton {
                 button: 2,
                 pressed: true,
             },
-            WireEvent::RelativeMotion { dx: -4, dy: 8 },
             WireEvent::Wheel {
                 delta_x: 1,
                 delta_y: -2,

@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 
-use crate::file_transfer::MAX_FILE_SIZE;
+use crate::transfer::MAX_TRANSFER_SIZE;
 
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 900 * 1024;
 
@@ -50,10 +50,10 @@ pub(crate) fn read_file() -> Result<Option<ClipboardFile>> {
         if !metadata.is_file() {
             return Ok(None);
         }
-        if metadata.len() > MAX_FILE_SIZE {
+        if metadata.len() > MAX_TRANSFER_SIZE {
             bail!(
                 "clipboard file exceeds the {} MiB limit",
-                MAX_FILE_SIZE / (1024 * 1024)
+                MAX_TRANSFER_SIZE / (1024 * 1024)
             );
         }
         let name = path
