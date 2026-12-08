@@ -1,4 +1,4 @@
-use std::{sync::atomic::Ordering, thread, time::Duration};
+use std::{collections::HashMap, fmt, sync::atomic::Ordering, thread, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -31,12 +31,46 @@ pub(crate) struct IpcResponse {
     pub(crate) status: Option<StatusPayload>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConnectionPath {
+    Direct,
+    Relay,
+    Unknown,
+}
+
+impl ConnectionPath {
+    fn current(connection: &iroh::endpoint::Connection) -> Self {
+        let paths = connection.paths();
+        if connection.close_reason().is_some() {
+            return Self::Unknown;
+        }
+        match paths.iter().find(|path| path.is_selected()) {
+            Some(path) if path.is_ip() => Self::Direct,
+            Some(path) if path.is_relay() => Self::Relay,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl fmt::Display for ConnectionPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct StatusPayload {
     pub(crate) endpoint_id: String,
     pub(crate) active: ActiveTarget,
     pub(crate) pointer_mode: RemotePointerMode,
     pub(crate) attached: Vec<Side>,
+    #[serde(default)]
+    pub(crate) paths: HashMap<Side, ConnectionPath>,
     pub(crate) captured_events: u64,
     pub(crate) normalized_events: u64,
     pub(crate) replay_failures: u64,
@@ -427,15 +461,27 @@ fn schedule_pointer_lock_recovery(state: &HostState, expected_target: ActiveTarg
 }
 
 async fn status_payload(state: &HostState) -> StatusPayload {
-    let attached = {
+    let paths: HashMap<_, _> = {
         let remotes = state.remotes.read().await;
-        remotes.keys().copied().collect::<Vec<_>>()
+        remotes
+            .iter()
+            .map(|(&side, peer)| {
+                let path = peer
+                    .connection
+                    .as_ref()
+                    .map_or(ConnectionPath::Unknown, ConnectionPath::current);
+                (side, path)
+            })
+            .collect()
     };
+    let mut attached: Vec<_> = paths.keys().copied().collect();
+    attached.sort_unstable_by_key(|side| side.release_bit());
     StatusPayload {
         endpoint_id: state.endpoint_id.to_string(),
         active: ActiveTarget::from_u8(state.active_target.load(Ordering::Relaxed)),
         pointer_mode: RemotePointerMode::from_u8(state.remote_pointer_mode.load(Ordering::Relaxed)),
         attached,
+        paths,
         captured_events: state.runtime_stats.captured_events.load(Ordering::Relaxed),
         normalized_events: state
             .runtime_stats
@@ -674,18 +720,26 @@ mod tests {
 
         assert!(response.ok);
         assert_eq!(
+            response.status.unwrap().paths[&Side::Right],
+            ConnectionPath::Unknown
+        );
+        assert_eq!(
             ActiveTarget::from_u8(state.active_target.load(Ordering::Acquire)),
             ActiveTarget::Right
         );
     }
 
     #[test]
-    fn status_payload_round_trip_includes_runtime_counters() {
+    fn status_payload_round_trip_includes_paths_and_runtime_counters() {
         let payload = StatusPayload {
             endpoint_id: "endpoint".to_string(),
             active: ActiveTarget::Right,
             pointer_mode: RemotePointerMode::Confine,
-            attached: vec![Side::Right],
+            attached: vec![Side::Left, Side::Right],
+            paths: HashMap::from([
+                (Side::Left, ConnectionPath::Relay),
+                (Side::Right, ConnectionPath::Direct),
+            ]),
             captured_events: 1,
             normalized_events: 2,
             replay_failures: 3,
@@ -703,6 +757,7 @@ mod tests {
         let encoded = serde_json::to_vec(&payload).expect("serialize payload");
         let decoded: StatusPayload = serde_json::from_slice(&encoded).expect("deserialize payload");
 
+        assert_eq!(decoded.paths, payload.paths);
         assert_eq!(decoded.captured_queue_full_mouse_dropped, 11);
         assert_eq!(decoded.captured_queue_full_non_mouse_dropped, 7);
         assert_eq!(decoded.writer_queue_full_dropped, 5);
@@ -711,5 +766,12 @@ mod tests {
         assert!(decoded.pointer_lock_active);
         assert!(decoded.pointer_tap_healthy);
         assert_eq!(decoded.capture_tap_stopped, 2);
+
+        let mut old_payload = serde_json::to_value(&payload).expect("serialize payload");
+        old_payload.as_object_mut().unwrap().remove("paths");
+        let decoded: StatusPayload =
+            serde_json::from_value(old_payload).expect("deserialize older payload");
+        assert_eq!(decoded.attached, payload.attached);
+        assert!(decoded.paths.is_empty());
     }
 }

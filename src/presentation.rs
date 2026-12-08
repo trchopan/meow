@@ -1,4 +1,7 @@
-use crate::{ipc::StatusPayload, model::Side};
+use crate::{
+    ipc::{ConnectionPath, StatusPayload},
+    model::Side,
+};
 
 pub(crate) fn print_host_ready(endpoint_id: &str, secret: &str) {
     println!("Host endpoint id: {endpoint_id}");
@@ -28,6 +31,20 @@ pub(crate) fn print_status_response(message: &str, status: Option<&StatusPayload
         println!("active: {}", status.active);
         println!("pointer_mode: {}", status.pointer_mode);
         println!("attached: {}", format_attached_sides(&status.attached));
+        let paths = status
+            .attached
+            .iter()
+            .map(|side| {
+                let side_name = format!("{side:?}").to_lowercase();
+                let path = status.paths.get(side).unwrap_or(&ConnectionPath::Unknown);
+                format!("{side_name}={path}")
+            })
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            println!("paths: none");
+        } else {
+            println!("paths: {}", paths.join(", "));
+        }
         println!(
             "drops: captured_mouse={} captured_non_mouse={} writer_dropped={} writer_forced_local={}",
             status.captured_queue_full_mouse_dropped,
