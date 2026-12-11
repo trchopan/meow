@@ -1,3 +1,5 @@
 /target
 .DS_Store
 /local
+/macos/.build
+/macos/.swiftpm
