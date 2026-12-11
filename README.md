@@ -91,6 +91,27 @@ You can also run directly with Cargo during development:
 cargo run -- host
 ```
 
+### macOS Status Bar App (`Meow.app`)
+
+You can also build and install the standalone macOS status bar app (`Meow.app`), which embeds the `meow` CLI inside the app bundle so macOS Accessibility and Input Monitoring permissions are granted directly to `Meow.app`:
+
+```sh
+# Build target/release/bundle/Meow.app
+make app
+
+# Install to ~/Applications/Meow.app
+make install-app
+
+# Build and launch Meow.app directly
+make run-app
+```
+
+`Meow.app` runs in the macOS menu bar (with no Dock icon) and supports:
+
+- **Host Mode**: Start/stop the host daemon, switch active target (`Local`, `Left`, `Right`, `Up`, `Down`), toggle pointer mode (`Edge-to-Edge` vs `Confine`), view connected peers and network paths (`Direct` vs `Relay`), copy the `meow attach` command, rotate the attach secret, or reset host identity.
+- **Attach Mode**: Connect to a remote host (with one-click clipboard parsing for `meow attach <id> <secret> --side <side>`), choose the relative side, and toggle the remote input overlay.
+- **Guided Permissions**: Check and grant macOS Accessibility and Input Monitoring permissions and view recent process logs.
+
 ## Quick Start
 
 1. On the machine with the physical keyboard/mouse (host), start the daemon:

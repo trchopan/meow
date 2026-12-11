@@ -38,6 +38,9 @@ Comprehensive handbook for coding agents working in this repository.
 - Lint: `make lint`
 - Test: `make test`
 - Build: `make build`
+- macOS status bar app bundle: `make app`
+- macOS status bar app tests: `make test-app`
+- Install macOS app to `~/Applications`: `make install-app`
 - One-machine smoke test: `cargo run -- dev-smoke --duration-secs 5 --side right`
 
 ## Safe Development Workflow
@@ -75,6 +78,8 @@ Comprehensive handbook for coding agents working in this repository.
 - `src/host_mouse.rs`: pointer dissociation, cursor warping, visibility helpers.
 - `src/macos_mouse_delta.rs`: macOS relative mouse delta capture via CGEventTap.
 - `src/macos_permissions.rs`: macOS Accessibility/Input Monitoring checks and prompts.
+- `macos/`: standalone Swift/SwiftUI macOS status bar app (`Meow.app`) managing Host and Attach modes.
+- `scripts/bundle-macos-app.sh`: packages `MeowApp` and `meow` into `target/release/bundle/Meow.app`.
 
 ## Common Change Areas
 
