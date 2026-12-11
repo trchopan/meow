@@ -14,9 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
+        include:
+          - target: aarch64-apple-darwin
+            swift_arch: arm64
+          - target: x86_64-apple-darwin
+            swift_arch: x86_64
     steps:
       - uses: actions/checkout@v4
 
@@ -31,10 +33,14 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target "${{ matrix.target }}"
 
-      - name: Package artifact
+      - name: Build macOS app binary
+        run: swift build -c release --package-path macos --arch "${{ matrix.swift_arch }}"
+
+      - name: Package artifacts
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME}"
+          app_version="${version#v}"
           artifact="meow-${version}-${{ matrix.target }}"
           package_dir="dist/${artifact}"
           mkdir -p "${package_dir}"
@@ -42,11 +48,22 @@ jobs:
           cp README.md LICENSE "${package_dir}/"
           tar -C dist -czf "dist/${artifact}.tar.gz" "${artifact}"
 
-      - name: Upload packaged artifact
+          swift_bin_dir="$(swift build -c release --package-path macos --arch "${{ matrix.swift_arch }}" --show-bin-path)"
+          app_bundle="target/${{ matrix.target }}/release/bundle/Meow.app"
+          APP_BUNDLE="${app_bundle}" \
+          MEOW_CLI_BIN="target/${{ matrix.target }}/release/meow" \
+          MEOW_APP_BIN="${swift_bin_dir}/MeowApp" \
+          APP_VERSION="${app_version}" \
+          sh ./scripts/bundle-macos-app.sh
+          ditto -c -k --keepParent "${app_bundle}" "dist/Meow-${version}-${{ matrix.target }}.app.zip"
+
+      - name: Upload packaged artifacts
         uses: actions/upload-artifact@v4
         with:
           name: meow-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.app.zip
           if-no-files-found: error
 
   publish-release:
@@ -63,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(dist/*.tar.gz)
+          files=(dist/*.tar.gz dist/*.app.zip)
           if [ ${#files[@]} -eq 0 ]; then
             echo "no artifacts found" >&2
             exit 1
@@ -76,4 +93,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.app.zip
             dist/SHA256SUMS

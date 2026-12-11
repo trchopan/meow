@@ -23,3 +23,7 @@ jobs:
         run: cargo test
       - name: Build
         run: cargo build
+      - name: macOS app tests
+        run: swift test --package-path macos
+      - name: Build macOS app bundle
+        run: make app

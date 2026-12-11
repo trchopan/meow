@@ -13,7 +13,25 @@ brew install meow
 
 ### GitHub Releases
 
-Download the matching archive from the latest release:
+#### macOS Status Bar App (`Meow.app`)
+
+Download the matching app archive from the latest release:
+
+- Apple Silicon: `Meow-vX.Y.Z-aarch64-apple-darwin.app.zip`
+- Intel Mac: `Meow-vX.Y.Z-x86_64-apple-darwin.app.zip`
+
+Extract and move `Meow.app` to `/Applications` (or `~/Applications`), then remove the macOS quarantine attribute if needed:
+
+```sh
+unzip -q Meow-vX.Y.Z-<target>.app.zip
+mv Meow.app /Applications/
+xattr -dr com.apple.quarantine /Applications/Meow.app
+open /Applications/Meow.app
+```
+
+#### CLI Binary (`meow`)
+
+Download the matching CLI archive from the latest release:
 
 - Apple Silicon: `meow-vX.Y.Z-aarch64-apple-darwin.tar.gz`
 - Intel Mac: `meow-vX.Y.Z-x86_64-apple-darwin.tar.gz`
