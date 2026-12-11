@@ -8,6 +8,11 @@ macOS-first keyboard and mouse sharing over iroh.
 
 ```sh
 brew tap trchopan/tap
+
+# Install the macOS status bar app (Meow.app)
+brew install --cask meow
+
+# Or install the standalone CLI binary
 brew install meow
 ```
 
