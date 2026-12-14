@@ -3,3 +3,5 @@
 /local
 /macos/.build
 /macos/.swiftpm
+__pycache__/
+*.pyc
