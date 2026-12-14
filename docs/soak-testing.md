@@ -29,6 +29,7 @@ Use this on your remote/attach Mac when your personal Host MacBook sleeps and wa
    ```sh
    sh ./scripts/soak/run-watch.sh --duration-secs 172800 --interval-secs 30 --check-leaks
    ```
+   *(Tip: if you plan to inspect live soak files remotely over SSH on macOS, pass `--out-dir /tmp/meow-soak` to avoid macOS TCC `~/Documents` restrictions for `sshd`.)*
 3. When you return (before restarting `Meow.app`):
    - Click the menu bar icon and note whether the popover or controls feel sluggish.
    - Press `Ctrl+C` in the watcher terminal **while `Meow.app` is still open** so `monitor.py` captures final `sample`, `vmmap`, `lsof`, and optional `leaks` snapshots before generating `summary.md`.
@@ -76,6 +77,7 @@ Every run writes to `local/soak/<run-id>/`:
   - `baseline_*`, `anomaly_*` (auto-captured if CPU, RSS, Mach ports, or FDs spike), and `final_*`:
   - `*.sample.txt`: live main-thread and worker call stacks (key evidence for UI sluggishness).
   - `*.vmmap.txt`: memory region breakdown (`MALLOC`, CoreAnimation/CG, ObjC/Swift, Mach).
+  - `*.heap.txt`: `heap -s` top retained object classes (catches live retained growth that `leaks` does not flag).
   - `*.lsof.txt`: open sockets, pipes, and files (automatically diffed in `summary.md`).
   - `*.leaks.txt`: object leak report (when `--check-leaks` is enabled).
 

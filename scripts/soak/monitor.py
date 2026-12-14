@@ -128,6 +128,7 @@ def classify_meow_command(command: str) -> Optional[str]:
         "lsof",
         "sample",
         "vmmap",
+        "heap",
         "leaks",
     }:
         return None
@@ -322,7 +323,15 @@ def capture_forensic_snapshot(
         out_path.write_text(stdout or stderr, encoding="utf-8")
         captured["vmmap"] = str(out_path)
 
-    # 3. sample call stacks (main thread & worker hotspots)
+    # 3. heap -s summary snapshot (top retained object classes)
+    rc, stdout, stderr = run_cmd(["heap", "-s", str(proc.pid)], timeout=20.0)
+    if rc == 0 or stdout:
+        out_path = snapshots_dir / f"{prefix}.heap.txt"
+        lines = (stdout or stderr).splitlines()[:80]
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        captured["heap"] = str(out_path)
+
+    # 4. sample call stacks (main thread & worker hotspots)
     if enable_sample:
         sample_path = snapshots_dir / f"{prefix}.sample.txt"
         rc, _, _ = run_cmd(
@@ -332,7 +341,7 @@ def capture_forensic_snapshot(
         if rc == 0 and sample_path.exists():
             captured["sample"] = str(sample_path)
 
-    # 4. optional leaks check (briefly pauses process, best run at final snapshot)
+    # 5. optional leaks check (briefly pauses process, best run at final snapshot)
     if run_leaks:
         rc, stdout, stderr = run_cmd(["leaks", str(proc.pid)], timeout=30.0)
         out_path = snapshots_dir / f"{prefix}.leaks.txt"
