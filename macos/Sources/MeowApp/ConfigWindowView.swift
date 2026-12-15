@@ -339,7 +339,7 @@ public struct ConfigWindowView: View {
                 .controlSize(.small)
 
                 Button {
-                    appState.refreshAll()
+                    appState.refreshAll(force: true)
                 } label: {
                     Label("Re-check Permissions", systemImage: "arrow.clockwise")
                 }
