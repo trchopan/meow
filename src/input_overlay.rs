@@ -304,14 +304,33 @@ mod ui {
 
     use crate::cli::{OverlayPosition, OverlayUiArgs};
 
+    struct AutoreleasePoolGuard(id);
+
+    impl AutoreleasePoolGuard {
+        unsafe fn new() -> Self {
+            Self(unsafe { NSAutoreleasePool::new(nil) })
+        }
+    }
+
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            unsafe {
+                self.0.drain();
+            }
+        }
+    }
+
     pub(crate) fn run(args: OverlayUiArgs) -> Result<()> {
         unsafe {
-            let _pool = NSAutoreleasePool::new(nil);
+            let _outer_pool = AutoreleasePoolGuard::new();
             let app = NSApp();
             app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
 
-            let backend = OverlayBackend::new(args.position)
-                .context("failed to create overlay window on main thread")?;
+            let backend = {
+                let _setup_pool = AutoreleasePoolGuard::new();
+                OverlayBackend::new(args.position)
+                    .context("failed to create overlay window on main thread")?
+            };
             let idle = Duration::from_millis(args.idle_ms.max(1));
             let mut visible = false;
             let mut last_activity = Instant::now();
@@ -330,7 +349,9 @@ mod ui {
             });
 
             loop {
-                match line_rx.recv_timeout(Duration::from_millis(50)) {
+                let received = line_rx.recv_timeout(Duration::from_millis(50));
+                let _iter_pool = AutoreleasePoolGuard::new();
+                match received {
                     Ok(line) => {
                         if line == "HIDE" {
                             backend.hide();
@@ -438,6 +459,7 @@ mod ui {
                 )
             ];
             if label == nil {
+                let _: () = msg_send![window, release];
                 return None;
             }
             let _: () = msg_send![label, setEditable:NO];
@@ -461,8 +483,9 @@ mod ui {
         }
 
         unsafe fn set_text(&self, text: &str) {
-            let text = unsafe { NSString::alloc(nil).init_str(text) };
-            let _: () = msg_send![self.label, setStringValue:text];
+            let ns_text = unsafe { NSString::alloc(nil).init_str(text) };
+            let _: () = msg_send![self.label, setStringValue: ns_text];
+            let _: () = msg_send![ns_text, release];
         }
 
         unsafe fn show(&self) {
@@ -474,9 +497,11 @@ mod ui {
             let _: () = msg_send![self.window, setAlphaValue:0.0f64];
         }
 
-        unsafe fn close(&self) {
+        unsafe fn close(self) {
             let _: () = msg_send![self.window, orderOut:nil];
             let _: () = msg_send![self.window, close];
+            let _: () = msg_send![self.label, release];
+            let _: () = msg_send![self.window, release];
         }
     }
 }
