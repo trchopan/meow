@@ -35,7 +35,7 @@ use crate::{
     protocol::{
         ALPN, AuthRequest, AuthResponse, ClientToHostMessage, HostToClientMessage, KeyAction,
         MAX_AUTH_MSG_SIZE, MAX_CLIPBOARD_MSG_SIZE, MAX_FEEDBACK_MSG_SIZE, ModifierFlags, WireEvent,
-        WireKey, read_framed_with_limit, write_framed,
+        WireKey, quic_transport_config, read_framed_with_limit, write_framed,
     },
     state::{host_state_path, load_or_create_host_secret_key, load_or_create_host_state},
 };
@@ -58,7 +58,9 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
     cleanup_stale_socket().await?;
 
     let host_secret_key = load_or_create_host_secret_key()?;
+    let transport_config = quic_transport_config()?;
     let endpoint = Endpoint::builder(presets::N0)
+        .transport_config(transport_config)
         .secret_key(host_secret_key)
         .alpns(vec![ALPN.to_vec(), crate::transfer::TRANSFER_ALPN.to_vec()])
         .bind()
@@ -168,14 +170,14 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
         .spawn();
     endpoint.online().await;
 
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+    let shutdown_signal = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_signal);
     if !state.shutdown_requested.load(Ordering::Relaxed) {
         tokio::select! {
-            signal = &mut ctrl_c => {
+            signal = &mut shutdown_signal => {
                 match signal {
-                    Ok(()) => info!("Ctrl+C received, shutting down host"),
-                    Err(err) => warn!("failed waiting for Ctrl+C; shutting down host: {err}"),
+                    Ok(name) => info!("{name} received, shutting down host"),
+                    Err(err) => warn!("failed waiting for shutdown signal; shutting down host: {err:#}"),
                 }
                 state.shutdown_requested.store(true, Ordering::Relaxed);
                 state.shutdown_notify.notify_waiters();
@@ -196,6 +198,31 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
     router.shutdown().await?;
     let _ = std::fs::remove_file(crate::state::socket_path()?);
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<&'static str> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result.context("failed waiting for Ctrl+C")?;
+                Ok("Ctrl+C")
+            }
+            _ = sigterm.recv() => Ok("SIGTERM"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed waiting for Ctrl+C")?;
+        Ok("Ctrl+C")
+    }
 }
 
 struct HostProtocol {

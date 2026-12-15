@@ -1,10 +1,14 @@
-use anyhow::{Result, bail};
-use iroh::endpoint::Connection;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use iroh::endpoint::{Connection, QuicTransportConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ScreenEdge, Side};
 
 pub(crate) const ALPN: &[u8] = b"meow/remote-input/4";
+pub(crate) const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 pub(crate) const MAX_AUTH_MSG_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_TRANSFER_FRAME_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_INPUT_MSG_SIZE: usize = 64 * 1024;
@@ -88,6 +92,18 @@ pub(crate) enum ClientToHostMessage {
     ClientEdgeReached { edge: ScreenEdge },
     ReplayFailure { kind: ReplayFailureKind, count: u64 },
     ClipboardData { request_id: u64, text: String },
+}
+
+pub(crate) fn quic_transport_config() -> Result<QuicTransportConfig> {
+    let idle_timeout = QUIC_MAX_IDLE_TIMEOUT
+        .try_into()
+        .context("invalid QUIC max idle timeout")?;
+    Ok(QuicTransportConfig::builder()
+        .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .default_path_keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .default_path_max_idle_timeout(QUIC_MAX_IDLE_TIMEOUT)
+        .max_idle_timeout(Some(idle_timeout))
+        .build())
 }
 
 pub(crate) async fn send_client_feedback(
@@ -322,5 +338,11 @@ mod tests {
     fn malformed_wire_payload_is_rejected() {
         assert!(bincode::deserialize::<WireEvent>(&[]).is_err());
         assert!(bincode::deserialize::<HostToClientMessage>(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn quic_transport_config_builds_with_keepalive_below_idle_timeout() {
+        assert!(QUIC_KEEP_ALIVE_INTERVAL < QUIC_MAX_IDLE_TIMEOUT);
+        assert!(quic_transport_config().is_ok());
     }
 }

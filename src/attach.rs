@@ -21,8 +21,9 @@ use crate::{
     model::ScreenEdge,
     protocol::{
         ALPN, AuthRequest, AuthResponse, ClientToHostMessage, HostToClientMessage, KeyAction,
-        MAX_AUTH_MSG_SIZE, ReplayFailureKind, WireEvent, WireKey, read_framed_with_clipboard_size,
-        read_framed_with_limit, send_client_feedback, write_framed,
+        MAX_AUTH_MSG_SIZE, ReplayFailureKind, WireEvent, WireKey, quic_transport_config,
+        read_framed_with_clipboard_size, read_framed_with_limit, send_client_feedback,
+        write_framed,
     },
     state::{ClientAttachLock, load_or_create_client_identity},
 };
@@ -32,18 +33,20 @@ const EDGE_PUSH_THRESHOLD_PX: i32 = 16;
 const EDGE_PUSH_RESET_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+    let shutdown_signal = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_signal);
     let host_id = EndpointId::from_str(&args.host_id).context("invalid host endpoint id")?;
     let _attach_lock = ClientAttachLock::acquire(&host_id.to_string(), args.side)?;
     let client_id = load_or_create_client_identity()?;
+    let transport_config = quic_transport_config()?;
     let endpoint = tokio::select! {
-        signal = &mut ctrl_c => {
-            signal.context("failed waiting for Ctrl+C")?;
-            info!("Ctrl+C received before client attach started");
+        signal = &mut shutdown_signal => {
+            let name = signal?;
+            info!("{name} received before client attach started");
             return Ok(());
         }
         result = Endpoint::builder(presets::N0)
+            .transport_config(transport_config)
             .secret_key(SecretKey::generate())
             .alpns(vec![ALPN.to_vec()])
             .bind() => result.context("failed to create iroh endpoint"),
@@ -51,18 +54,18 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
     endpoint.online().await;
 
     let connection = tokio::select! {
-        signal = &mut ctrl_c => {
-            signal.context("failed waiting for Ctrl+C")?;
-            info!("Ctrl+C received while connecting to host");
+        signal = &mut shutdown_signal => {
+            let name = signal?;
+            info!("{name} received while connecting to host");
             return Ok(());
         }
         result = endpoint.connect(host_id, ALPN) => result.context("failed to connect to host"),
     }?;
 
     let (mut send, mut recv) = tokio::select! {
-        signal = &mut ctrl_c => {
-            signal.context("failed waiting for Ctrl+C")?;
-            info!("Ctrl+C received while opening host stream");
+        signal = &mut shutdown_signal => {
+            let name = signal?;
+            info!("{name} received while opening host stream");
             connection.close(0u32.into(), b"client attach interrupted");
             return Ok(());
         }
@@ -75,9 +78,9 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
         name: format!("remote-{}", Uuid::new_v4().simple()),
     };
     tokio::select! {
-        signal = &mut ctrl_c => {
-            signal.context("failed waiting for Ctrl+C")?;
-            info!("Ctrl+C received while authenticating with host");
+        signal = &mut shutdown_signal => {
+            let name = signal?;
+            info!("{name} received while authenticating with host");
             connection.close(0u32.into(), b"client attach interrupted");
             return Ok(());
         }
@@ -85,9 +88,9 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
     }?;
 
     let response: AuthResponse = tokio::select! {
-        signal = &mut ctrl_c => {
-            signal.context("failed waiting for Ctrl+C")?;
-            info!("Ctrl+C received while waiting for host authentication");
+        signal = &mut shutdown_signal => {
+            let name = signal?;
+            info!("{name} received while waiting for host authentication");
             connection.close(0u32.into(), b"client attach interrupted");
             return Ok(());
         }
@@ -137,14 +140,14 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
         }
 
         let (message, frame_size): (HostToClientMessage, usize) = match tokio::select! {
-            signal = &mut ctrl_c => {
+            signal = &mut shutdown_signal => {
                 match signal {
-                    Ok(()) => {
-                        info!("Ctrl+C received, shutting down client attach");
+                    Ok(name) => {
+                        info!("{name} received, shutting down client attach");
                         interrupted = true;
                         break Ok(());
                     }
-                    Err(err) => break Err(err.into()),
+                    Err(err) => break Err(err),
                 }
             }
             frame = read_framed_with_clipboard_size(&mut recv) => frame,
@@ -391,6 +394,31 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
     }
 
     run_result
+}
+
+async fn wait_for_shutdown_signal() -> Result<&'static str> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result.context("failed waiting for Ctrl+C")?;
+                Ok("Ctrl+C")
+            }
+            _ = sigterm.recv() => Ok("SIGTERM"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed waiting for Ctrl+C")?;
+        Ok("Ctrl+C")
+    }
 }
 
 #[derive(Default)]
