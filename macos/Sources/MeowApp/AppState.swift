@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -24,12 +25,36 @@ public final class AppState: ObservableObject {
 
     public var onOpenConfigWindow: ((WindowTab) -> Void)?
 
+    private struct FileSignature: Equatable {
+        let path: String
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let fileSize: Int64
+        let inode: UInt64
+    }
+
     private let processController = ProcessController()
     private var pollTimer: Timer?
     private let defaults = UserDefaults.standard
+    private var lastPermissionCheck: Date?
+    private var cachedHostStateSignature: FileSignature?
+    private var hasLoadedHostStateCache: Bool = false
+    private var isPopoverVisible: Bool = false
+    private var isConfigWindowVisible: Bool = false
+    private var isRefreshingHostStatus: Bool = false
+
+    private var isUIVisible: Bool {
+        isPopoverVisible || isConfigWindowVisible
+    }
 
     private static let attachProfileKey = "sh.meow.app.attachProfile"
     private static let operatingModeKey = "sh.meow.app.operatingMode"
+    private static let backgroundPermissionRefreshInterval: TimeInterval = 30.0
+    private static let logTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     public init() {
         if let savedModeRaw = defaults.string(forKey: Self.operatingModeKey),
@@ -45,8 +70,16 @@ public final class AppState: ObservableObject {
         }
 
         setupProcessCallbacks()
-        refreshAll()
+        refreshAll(force: true)
         startPolling()
+    }
+
+    public func setPopoverVisible(_ visible: Bool) {
+        isPopoverVisible = visible
+    }
+
+    public func setConfigWindowVisible(_ visible: Bool) {
+        isConfigWindowVisible = visible
     }
 
     private func setupProcessCallbacks() {
@@ -67,9 +100,13 @@ public final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.appendLog("meow process exited with code \(status)")
-                if self.attachRunning {
-                    self.attachRunning = false
-                    self.attachConnected = false
+                if !self.processController.isRunning {
+                    if self.attachRunning {
+                        self.attachRunning = false
+                    }
+                    if self.attachConnected {
+                        self.attachConnected = false
+                    }
                 }
                 self.refreshHostStatus()
             }
@@ -85,37 +122,97 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func refreshAll() {
-        permissions = PermissionsManager.currentStatus()
-        persistedHostState = MeowPaths.loadPersistedHostState()
+    public func refreshAll(force: Bool = false) {
+        refreshPermissionsIfNeeded(force: force)
+        refreshPersistedHostState(force: force)
         refreshHostStatus()
+    }
+
+    private func refreshPermissionsIfNeeded(force: Bool) {
+        let now = Date()
+        if !force && !isUIVisible,
+           let lastCheck = lastPermissionCheck,
+           now.timeIntervalSince(lastCheck) < Self.backgroundPermissionRefreshInterval {
+            return
+        }
+        lastPermissionCheck = now
+        let latest = PermissionsManager.currentStatus()
+        if permissions != latest {
+            permissions = latest
+        }
+    }
+
+    private func refreshPersistedHostState(force: Bool) {
+        let url = MeowPaths.hostStateURL()
+        let signature = Self.fileSignature(for: url)
+        if !force && hasLoadedHostStateCache && signature == cachedHostStateSignature {
+            return
+        }
+        cachedHostStateSignature = signature
+        hasLoadedHostStateCache = true
+
+        let latest: PersistedHostState? = signature == nil ? nil : MeowPaths.loadPersistedHostState()
+        if persistedHostState != latest {
+            persistedHostState = latest
+        }
+    }
+
+    private static func fileSignature(for url: URL) -> FileSignature? {
+        var st = Darwin.stat()
+        let result: Int32 = stat(url.path, &st)
+        guard result == 0 else {
+            return nil
+        }
+        return FileSignature(
+            path: url.path,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            fileSize: st.st_size,
+            inode: st.st_ino
+        )
     }
 
     public func refreshHostStatus() {
         let socketURL = MeowPaths.socketURL()
         guard FileManager.default.fileExists(atPath: socketURL.path) else {
-            hostRunning = false
-            hostStatus = nil
+            if hostRunning {
+                hostRunning = false
+            }
+            if hostStatus != nil {
+                hostStatus = nil
+            }
             return
         }
+
+        guard !isRefreshingHostStatus else { return }
+        isRefreshingHostStatus = true
 
         Task.detached {
             let response = try? IpcClient.send(.status)
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                self.isRefreshingHostStatus = false
                 if let response, response.ok, let payload = response.status {
-                    self.hostRunning = true
-                    self.hostStatus = payload
+                    if !self.hostRunning {
+                        self.hostRunning = true
+                    }
+                    if self.hostStatus != payload {
+                        self.hostStatus = payload
+                    }
                     if self.persistedHostState == nil {
-                        self.persistedHostState = MeowPaths.loadPersistedHostState()
+                        self.refreshPersistedHostState(force: true)
                     }
                     // Enforce mutual exclusivity if an external `meow host` was started
                     if self.mode != .host && !self.attachRunning {
                         self.mode = .host
                     }
                 } else {
-                    self.hostRunning = false
-                    self.hostStatus = nil
+                    if self.hostRunning {
+                        self.hostRunning = false
+                    }
+                    if self.hostStatus != nil {
+                        self.hostStatus = nil
+                    }
                 }
             }
         }
@@ -160,7 +257,7 @@ public final class AppState: ObservableObject {
     // MARK: - Host Actions
 
     public func startHost(openPermissionsWindow: () -> Void) {
-        permissions = PermissionsManager.currentStatus()
+        refreshPermissionsIfNeeded(force: true)
         guard permissions.allHostPermissionsGranted else {
             errorMessage = "Accessibility and Input Monitoring permissions are required for Host mode."
             selectedWindowTab = .permissions
@@ -172,14 +269,16 @@ public final class AppState: ObservableObject {
         if attachRunning {
             stopAttach()
         }
-        mode = .host
+        if mode != .host {
+            mode = .host
+        }
         defaults.set(OperatingMode.host.rawValue, forKey: Self.operatingModeKey)
 
         do {
             try processController.startLongRunning(arguments: ["host"])
             appendLog("Started `meow host`")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.refreshAll()
+                self?.refreshAll(force: true)
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -229,8 +328,11 @@ public final class AppState: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     if response.ok {
-                        self.hostStatus = response.status ?? self.hostStatus
-                        self.persistedHostState = MeowPaths.loadPersistedHostState()
+                        let updated = response.status ?? self.hostStatus
+                        if self.hostStatus != updated {
+                            self.hostStatus = updated
+                        }
+                        self.refreshPersistedHostState(force: true)
                     } else {
                         self.errorMessage = response.message
                     }
@@ -268,7 +370,7 @@ public final class AppState: ObservableObject {
         do {
             let output = try ProcessController.runOneShot(arguments: ["rotate-secret"])
             appendLog(output)
-            persistedHostState = MeowPaths.loadPersistedHostState()
+            refreshPersistedHostState(force: true)
             showTransientBanner("Attach secret rotated")
         } catch {
             errorMessage = error.localizedDescription
@@ -283,7 +385,7 @@ public final class AppState: ObservableObject {
         do {
             let output = try ProcessController.runOneShot(arguments: ["reset-identity"])
             appendLog(output)
-            persistedHostState = MeowPaths.loadPersistedHostState()
+            refreshPersistedHostState(force: true)
             showTransientBanner("Host identity reset")
         } catch {
             errorMessage = error.localizedDescription
@@ -319,7 +421,7 @@ public final class AppState: ObservableObject {
     }
 
     public func startAttach(openWindow: (WindowTab) -> Void) {
-        permissions = PermissionsManager.currentStatus()
+        refreshPermissionsIfNeeded(force: true)
         guard permissions.attachPermissionsGranted else {
             errorMessage = "Accessibility permission is required to inject remote keyboard/mouse events."
             selectedWindowTab = .permissions
@@ -427,9 +529,7 @@ public final class AppState: ObservableObject {
     }
 
     private func appendLog(_ line: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let stamped = "[\(formatter.string(from: Date()))] \(line)"
+        let stamped = "[\(Self.logTimeFormatter.string(from: Date()))] \(line)"
         recentLogs.append(stamped)
         if recentLogs.count > 80 {
             recentLogs.removeFirst(recentLogs.count - 80)

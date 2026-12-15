@@ -82,12 +82,14 @@ public final class ProcessController {
         let logCallback = onLogLine
         let exitCallback = onProcessExit
 
-        Self.attachLineReader(to: stdoutPipe.fileHandleForReading, callback: logCallback)
-        Self.attachLineReader(to: stderrPipe.fileHandleForReading, callback: logCallback)
+        let stdoutReader = ManagedPipeReader(handle: stdoutPipe.fileHandleForReading)
+        let stderrReader = ManagedPipeReader(handle: stderrPipe.fileHandleForReading)
+        stdoutReader.start(callback: logCallback)
+        stderrReader.start(callback: logCallback)
 
         process.terminationHandler = { [weak self] terminated in
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            stdoutReader.close()
+            stderrReader.close()
             self?.lock.lock()
             if self?.childProcess === terminated {
                 self?.childProcess = nil
@@ -96,7 +98,19 @@ public final class ProcessController {
             exitCallback?(terminated.terminationStatus)
         }
 
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            stdoutReader.close()
+            stderrReader.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            throw error
+        }
+
+        // Close parent's write ends immediately so EOF is delivered as soon as the child closes them.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
 
         lock.lock()
         childProcess = process
@@ -141,10 +155,19 @@ public final class ProcessController {
         process.standardOutput = pipe
         process.standardError = pipe
 
-        try process.run()
-        process.waitUntilExit()
+        do {
+            try process.run()
+        } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+            throw error
+        }
+
+        try? pipe.fileHandleForWriting.close()
+        defer { try? pipe.fileHandleForReading.close() }
 
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let output = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
@@ -163,21 +186,63 @@ public final class ProcessController {
         return output
     }
 
-    private static func attachLineReader(
-        to handle: FileHandle,
-        callback: (@Sendable (String) -> Void)?
-    ) {
-        guard let callback else { return }
-        handle.readabilityHandler = { fileHandle in
-            let data = fileHandle.availableData
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-            let lines = chunk.components(separatedBy: .newlines)
-            for line in lines {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    callback(trimmed)
+    private final class ManagedPipeReader: @unchecked Sendable {
+        private let handle: FileHandle
+        private let lock = NSLock()
+        private var isClosed = false
+
+        init(handle: FileHandle) {
+            self.handle = handle
+        }
+
+        func start(callback: (@Sendable (String) -> Void)?) {
+            handle.readabilityHandler = { [weak self] fileHandle in
+                guard let self else {
+                    fileHandle.readabilityHandler = nil
+                    try? fileHandle.close()
+                    return
+                }
+
+                let data: Data
+                self.lock.lock()
+                if self.isClosed {
+                    fileHandle.readabilityHandler = nil
+                    self.lock.unlock()
+                    return
+                }
+                data = fileHandle.availableData
+                if data.isEmpty {
+                    self.isClosed = true
+                    fileHandle.readabilityHandler = nil
+                    try? fileHandle.close()
+                    self.lock.unlock()
+                    return
+                }
+                self.lock.unlock()
+
+                guard let callback, let chunk = String(data: data, encoding: .utf8) else {
+                    return
+                }
+                let lines = chunk.components(separatedBy: .newlines)
+                for line in lines {
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        callback(trimmed)
+                    }
                 }
             }
+        }
+
+        func close() {
+            lock.lock()
+            guard !isClosed else {
+                lock.unlock()
+                return
+            }
+            isClosed = true
+            handle.readabilityHandler = nil
+            try? handle.close()
+            lock.unlock()
         }
     }
 }
