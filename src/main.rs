@@ -20,6 +20,7 @@ mod model;
 mod presentation;
 mod probe;
 mod protocol;
+mod relay;
 mod state;
 mod transfer;
 

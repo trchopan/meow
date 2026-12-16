@@ -12,6 +12,7 @@ public final class AppState: ObservableObject {
     @Published public var hostStatus: StatusPayload?
     @Published public var persistedHostState: PersistedHostState?
     @Published public var selectedCopySide: Side = .right
+    @Published public var hostRelayUrl: String = ""
 
     @Published public var attachProfile: AttachProfile
     @Published public var attachRunning: Bool = false
@@ -49,6 +50,7 @@ public final class AppState: ObservableObject {
 
     private static let attachProfileKey = "sh.meow.app.attachProfile"
     private static let operatingModeKey = "sh.meow.app.operatingMode"
+    private static let hostRelayUrlKey = "sh.meow.app.hostRelayUrl"
     private static let backgroundPermissionRefreshInterval: TimeInterval = 30.0
     private static let logTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -60,6 +62,10 @@ public final class AppState: ObservableObject {
         if let savedModeRaw = defaults.string(forKey: Self.operatingModeKey),
            let savedMode = OperatingMode(rawValue: savedModeRaw) {
             self.mode = savedMode
+        }
+
+        if let savedHostRelay = defaults.string(forKey: Self.hostRelayUrlKey) {
+            self.hostRelayUrl = RelayUrlValidator.canonical(savedHostRelay)
         }
 
         if let data = defaults.data(forKey: Self.attachProfileKey),
@@ -90,7 +96,11 @@ public final class AppState: ObservableObject {
                 if line.contains("Attached to host as") {
                     self.attachConnected = true
                     self.errorMessage = nil
-                } else if line.contains("host denied attach") || line.contains("failed to connect") {
+                } else if line.contains("host denied attach")
+                    || line.contains("failed to connect")
+                    || line.contains("failed to create iroh endpoint")
+                    || line.contains("invalid relay URL")
+                    || line.contains("relay URL must") {
                     self.errorMessage = line
                 }
             }
@@ -256,12 +266,56 @@ public final class AppState: ObservableObject {
 
     // MARK: - Host Actions
 
+    public var normalizedHostRelayUrl: String? {
+        RelayUrlValidator.normalizedOptional(hostRelayUrl)
+    }
+
+    public var effectiveHostRelayUrl: String? {
+        if hostRunning {
+            return RelayUrlValidator.normalizedOptional(hostStatus?.relayUrl)
+        }
+        return normalizedHostRelayUrl
+    }
+
+    public var hostRelayRestartRequired: Bool {
+        guard hostRunning else { return false }
+        let active = RelayUrlValidator.normalizedOptional(hostStatus?.relayUrl) ?? ""
+        let saved = normalizedHostRelayUrl ?? ""
+        return active != saved
+    }
+
+    @discardableResult
+    public func saveHostRelayUrl(_ raw: String) -> Bool {
+        if let validationError = RelayUrlValidator.validate(raw) {
+            errorMessage = validationError
+            return false
+        }
+        let canonical = RelayUrlValidator.canonical(raw)
+        hostRelayUrl = canonical
+        defaults.set(canonical, forKey: Self.hostRelayUrlKey)
+        errorMessage = nil
+        if hostRelayRestartRequired {
+            showTransientBanner("Saved relay URL — restart Host daemon to apply")
+        } else if canonical.isEmpty {
+            showTransientBanner("Host relay reset to default public relays")
+        } else {
+            showTransientBanner("Saved custom Host relay URL")
+        }
+        return true
+    }
+
     public func startHost(openPermissionsWindow: () -> Void) {
         refreshPermissionsIfNeeded(force: true)
         guard permissions.allHostPermissionsGranted else {
             errorMessage = "Accessibility and Input Monitoring permissions are required for Host mode."
             selectedWindowTab = .permissions
             openPermissionsWindow()
+            return
+        }
+
+        if let validationError = RelayUrlValidator.validate(hostRelayUrl) {
+            errorMessage = validationError
+            openConfigurationWindow(tab: .host)
             return
         }
 
@@ -274,14 +328,30 @@ public final class AppState: ObservableObject {
         }
         defaults.set(OperatingMode.host.rawValue, forKey: Self.operatingModeKey)
 
+        let args = MeowCliArguments.hostArguments(relayUrl: hostRelayUrl)
         do {
-            try processController.startLongRunning(arguments: ["host"])
-            appendLog("Started `meow host`")
+            try processController.startLongRunning(arguments: args)
+            appendLog("Started `meow \(args.joined(separator: " "))`")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.refreshAll(force: true)
             }
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    public func restartHost(openPermissionsWindow: @escaping () -> Void) {
+        errorMessage = nil
+        Task.detached {
+            _ = try? IpcClient.send(.stop)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.processController.stopRunningProcess()
+                self.hostRunning = false
+                self.hostStatus = nil
+                self.startHost(openPermissionsWindow: openPermissionsWindow)
+            }
         }
     }
 
@@ -356,7 +426,12 @@ public final class AppState: ObservableObject {
             errorMessage = "Host identity/secret not initialized yet. Start Host once first."
             return
         }
-        let command = "meow attach \(endpoint) \(secret) --side \(targetSide.rawValue)"
+        let command = MeowCliArguments.attachCommandString(
+            endpointId: endpoint,
+            secret: secret,
+            side: targetSide,
+            relayUrl: effectiveHostRelayUrl
+        )
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
         showTransientBanner("Copied attach command for \(targetSide.label)")
@@ -414,9 +489,22 @@ public final class AppState: ObservableObject {
         if let side = parsed.side {
             updated.side = side
         }
+        if let relayUrl = parsed.relayUrl {
+            if let validationError = RelayUrlValidator.validate(relayUrl) {
+                errorMessage = validationError
+                return false
+            }
+            updated.relayUrl = RelayUrlValidator.canonical(relayUrl)
+        } else if parsed.isFullCommand {
+            updated.relayUrl = ""
+        }
         saveAttachProfile(updated)
         errorMessage = nil
-        showTransientBanner("Parsed Host ID & Secret from clipboard")
+        showTransientBanner(
+            parsed.relayUrl != nil
+                ? "Parsed Host ID, Secret & Relay URL from clipboard"
+                : "Parsed Host ID & Secret from clipboard"
+        )
         return true
     }
 
@@ -435,6 +523,13 @@ public final class AppState: ObservableObject {
             return
         }
 
+        if let validationError = RelayUrlValidator.validate(attachProfile.relayUrl) {
+            errorMessage = validationError
+            selectedWindowTab = .attach
+            openWindow(.attach)
+            return
+        }
+
         errorMessage = nil
         if hostRunning {
             stopHost()
@@ -442,24 +537,14 @@ public final class AppState: ObservableObject {
         mode = .attach
         defaults.set(OperatingMode.attach.rawValue, forKey: Self.operatingModeKey)
 
-        var args = [
-            "attach",
-            attachProfile.hostId.trimmingCharacters(in: .whitespacesAndNewlines),
-            attachProfile.secret.trimmingCharacters(in: .whitespacesAndNewlines),
-            "--side",
-            attachProfile.side.rawValue
-        ]
-        if attachProfile.inputOverlay {
-            args.append("--input-overlay")
-            args.append("--input-overlay-position")
-            args.append(attachProfile.overlayPosition.rawValue)
-        }
+        let args = MeowCliArguments.attachArguments(profile: attachProfile)
 
         do {
             try processController.startLongRunning(arguments: args)
             attachRunning = true
             attachConnected = false
-            appendLog("Starting `meow attach` as \(attachProfile.side.rawValue)...")
+            let relayNote = attachProfile.normalizedRelayUrl.map { " via \($0)" } ?? ""
+            appendLog("Starting `meow attach` as \(attachProfile.side.rawValue)\(relayNote)...")
         } catch {
             attachRunning = false
             attachConnected = false

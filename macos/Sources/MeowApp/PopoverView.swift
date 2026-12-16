@@ -197,6 +197,13 @@ public struct PopoverView: View {
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
+                    if let relay = appState.effectiveHostRelayUrl {
+                        Text("Relay: \(RelayUrlValidator.displayHost(relay))")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
                 Spacer()
                 Toggle(
@@ -329,6 +336,13 @@ public struct PopoverView: View {
                         )
                         .font(.caption2)
                         .foregroundColor(.secondary)
+                        if let relay = appState.attachProfile.normalizedRelayUrl {
+                            Text("Relay: \(RelayUrlValidator.displayHost(relay))")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     } else {
                         Text("No host configured yet")
                             .font(.caption2)

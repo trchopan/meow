@@ -3,12 +3,32 @@ use crate::{
     model::Side,
 };
 
-pub(crate) fn print_host_ready(endpoint_id: &str, secret: &str) {
+pub(crate) fn format_attach_command(
+    endpoint_id: &str,
+    secret: &str,
+    side: Side,
+    relay_url: Option<&str>,
+) -> String {
+    match relay_url.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(relay_url) => {
+            format!("meow attach {endpoint_id} {secret} --side {side} --relay-url {relay_url}")
+        }
+        None => format!("meow attach {endpoint_id} {secret} --side {side}"),
+    }
+}
+
+pub(crate) fn print_host_ready(endpoint_id: &str, secret: &str, relay_url: Option<&str>) {
     println!("Host endpoint id: {endpoint_id}");
     println!("Session secret: {secret}");
+    if let Some(relay_url) = relay_url {
+        println!("Custom relay: {relay_url}");
+    }
     println!();
     println!("On remote machine, run:");
-    println!("  meow attach {endpoint_id} {secret} --side right");
+    println!(
+        "  {}",
+        format_attach_command(endpoint_id, secret, Side::Right, relay_url)
+    );
     println!();
     println!("Use meow local/right/left/up/down to switch target.");
 }
@@ -28,6 +48,9 @@ pub(crate) fn print_status_response(message: &str, status: Option<&StatusPayload
     println!("{message}");
     if let Some(status) = status {
         println!("endpoint: {}", status.endpoint_id);
+        if let Some(relay_url) = status.relay_url.as_deref() {
+            println!("relay: {relay_url}");
+        }
         println!("active: {}", status.active);
         println!("pointer_mode: {}", status.pointer_mode);
         println!("attached: {}", format_attached_sides(&status.attached));
@@ -75,5 +98,27 @@ fn format_attached_sides(attached: &[Side]) -> String {
             .map(|s| s.as_str())
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_attach_command_handles_default_and_custom_relay() {
+        assert_eq!(
+            format_attach_command("host-id", "secret-val", Side::Right, None),
+            "meow attach host-id secret-val --side right"
+        );
+        assert_eq!(
+            format_attach_command(
+                "host-id",
+                "secret-val",
+                Side::Left,
+                Some("https://relay.example.com"),
+            ),
+            "meow attach host-id secret-val --side left --relay-url https://relay.example.com"
+        );
     }
 }

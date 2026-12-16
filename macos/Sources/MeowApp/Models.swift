@@ -149,6 +149,7 @@ public enum IpcCommand: Encodable, Equatable {
 
 public struct StatusPayload: Codable, Equatable {
     public let endpointId: String
+    public let relayUrl: String?
     public let active: ActiveTarget
     public let pointerMode: RemotePointerMode
     public let attached: [Side]
@@ -168,6 +169,7 @@ public struct StatusPayload: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case endpointId = "endpoint_id"
+        case relayUrl = "relay_url"
         case active
         case pointerMode = "pointer_mode"
         case attached
@@ -224,8 +226,121 @@ public struct PersistedHostState: Codable, Equatable {
         case rightKey = "right_key"
     }
 
-    public func attachCommand(for side: Side) -> String {
-        "meow attach \(endpointId) \(attachSecret) --side \(side.rawValue)"
+    public func attachCommand(for side: Side, relayUrl: String? = nil) -> String {
+        MeowCliArguments.attachCommandString(
+            endpointId: endpointId,
+            secret: attachSecret,
+            side: side,
+            relayUrl: relayUrl
+        )
+    }
+}
+
+public enum RelayUrlValidator {
+    public static func canonical(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if validate(trimmed) == nil {
+            return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        }
+        return trimmed
+    }
+
+    public static func normalizedOptional(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let value = canonical(raw)
+        return value.isEmpty ? nil : value
+    }
+
+    public static func validate(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return nil
+        }
+
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else {
+            return "Relay URL must start with https:// or http://"
+        }
+
+        if trimmed.contains("?") || trimmed.contains("#") {
+            return "Relay URL must not include a query string or fragment"
+        }
+
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = components.host,
+              !host.isEmpty else {
+            return "Enter a valid relay URL such as https://relay.example.com"
+        }
+
+        if components.user != nil || components.password != nil {
+            return "Relay URL must not include credentials"
+        }
+
+        if !components.path.isEmpty && components.path != "/" {
+            return "Relay URL must not include a path; use the base origin (e.g. https://relay.example.com)"
+        }
+
+        return nil
+    }
+
+    public static func displayHost(_ raw: String) -> String {
+        let trimmed = canonical(raw)
+        guard let components = URLComponents(string: trimmed),
+              let host = components.host,
+              !host.isEmpty else {
+            return trimmed
+        }
+        if let port = components.port {
+            return "\(host):\(port)"
+        }
+        return host
+    }
+}
+
+public enum MeowCliArguments {
+    public static func hostArguments(relayUrl: String) -> [String] {
+        var args = ["host"]
+        if let normalized = RelayUrlValidator.normalizedOptional(relayUrl) {
+            args.append("--relay-url")
+            args.append(normalized)
+        }
+        return args
+    }
+
+    public static func attachArguments(profile: AttachProfile) -> [String] {
+        var args = [
+            "attach",
+            profile.hostId.trimmingCharacters(in: .whitespacesAndNewlines),
+            profile.secret.trimmingCharacters(in: .whitespacesAndNewlines),
+            "--side",
+            profile.side.rawValue
+        ]
+        if let relayUrl = profile.normalizedRelayUrl {
+            args.append("--relay-url")
+            args.append(relayUrl)
+        }
+        if profile.inputOverlay {
+            args.append("--input-overlay")
+            args.append("--input-overlay-position")
+            args.append(profile.overlayPosition.rawValue)
+        }
+        return args
+    }
+
+    public static func attachCommandString(
+        endpointId: String,
+        secret: String,
+        side: Side,
+        relayUrl: String? = nil
+    ) -> String {
+        var command = "meow attach \(endpointId) \(secret) --side \(side.rawValue)"
+        if let normalized = RelayUrlValidator.normalizedOptional(relayUrl) {
+            command += " --relay-url \(normalized)"
+        }
+        return command
     }
 }
 
@@ -235,19 +350,45 @@ public struct AttachProfile: Codable, Equatable {
     public var side: Side
     public var inputOverlay: Bool
     public var overlayPosition: OverlayPosition
+    public var relayUrl: String
 
     public init(
         hostId: String = "",
         secret: String = "",
         side: Side = .right,
         inputOverlay: Bool = false,
-        overlayPosition: OverlayPosition = .topRight
+        overlayPosition: OverlayPosition = .topRight,
+        relayUrl: String = ""
     ) {
         self.hostId = hostId
         self.secret = secret
         self.side = side
         self.inputOverlay = inputOverlay
         self.overlayPosition = overlayPosition
+        self.relayUrl = relayUrl
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hostId
+        case secret
+        case side
+        case inputOverlay
+        case overlayPosition
+        case relayUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.hostId = try container.decodeIfPresent(String.self, forKey: .hostId) ?? ""
+        self.secret = try container.decodeIfPresent(String.self, forKey: .secret) ?? ""
+        self.side = try container.decodeIfPresent(Side.self, forKey: .side) ?? .right
+        self.inputOverlay = try container.decodeIfPresent(Bool.self, forKey: .inputOverlay) ?? false
+        self.overlayPosition = try container.decodeIfPresent(OverlayPosition.self, forKey: .overlayPosition) ?? .topRight
+        self.relayUrl = try container.decodeIfPresent(String.self, forKey: .relayUrl) ?? ""
+    }
+
+    public var normalizedRelayUrl: String? {
+        RelayUrlValidator.normalizedOptional(relayUrl)
     }
 
     public var isConfigured: Bool {
@@ -262,10 +403,25 @@ public struct AttachProfile: Codable, Equatable {
     }
 }
 
+public struct ParsedAttachCommand: Equatable {
+    public let hostId: String
+    public let secret: String
+    public let side: Side?
+    public let relayUrl: String?
+    public let isFullCommand: Bool
+}
+
 public enum AttachCommandParser {
-    /// Parses a CLI command like `meow attach <host_id> <secret> --side right`
+    private static let skippedValueFlags: Set<String> = [
+        "--input-overlay-position",
+        "--input-overlay-idle-ms",
+        "--probe-duration-secs",
+        "--test-drop-sequence"
+    ]
+
+    /// Parses a CLI command like `meow attach <host_id> <secret> --side right [--relay-url https://...]`
     /// or raw `<host_id> <secret>` tokens from clipboard text.
-    public static func parse(_ raw: String) -> (hostId: String, secret: String, side: Side?)? {
+    public static func parse(_ raw: String) -> ParsedAttachCommand? {
         let tokens = raw
             .components(separatedBy: .whitespacesAndNewlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -275,13 +431,17 @@ public enum AttachCommandParser {
 
         var positional: [String] = []
         var parsedSide: Side?
+        var parsedRelayUrl: String?
+        var isFullCommand = false
         var idx = 0
 
         // Skip leading `meow` and `attach` if present
         if idx < tokens.count && (tokens[idx] == "meow" || tokens[idx].hasSuffix("/meow")) {
+            isFullCommand = true
             idx += 1
         }
         if idx < tokens.count && tokens[idx] == "attach" {
+            isFullCommand = true
             idx += 1
         }
 
@@ -298,8 +458,22 @@ public enum AttachCommandParser {
                 parsedSide = Side(rawValue: value)
                 idx += 1
                 continue
+            } else if token == "--relay-url" {
+                if idx + 1 < tokens.count {
+                    parsedRelayUrl = stripQuotes(tokens[idx + 1])
+                    idx += 2
+                    continue
+                }
+            } else if token.hasPrefix("--relay-url=") {
+                let value = String(token.dropFirst("--relay-url=".count))
+                parsedRelayUrl = stripQuotes(value)
+                idx += 1
+                continue
+            } else if skippedValueFlags.contains(token) {
+                idx += (idx + 1 < tokens.count) ? 2 : 1
+                continue
             } else if token.hasPrefix("-") {
-                // Skip other flags
+                // Skip other boolean or `--flag=value` flags
                 idx += 1
                 continue
             }
@@ -312,7 +486,22 @@ public enum AttachCommandParser {
         let hostId = positional[0]
         let secret = positional[1]
         guard !hostId.isEmpty, !secret.isEmpty else { return nil }
-        return (hostId: hostId, secret: secret, side: parsedSide)
+        return ParsedAttachCommand(
+            hostId: hostId,
+            secret: secret,
+            side: parsedSide,
+            relayUrl: parsedRelayUrl,
+            isFullCommand: isFullCommand
+        )
+    }
+
+    private static func stripQuotes(_ value: String) -> String {
+        if value.count >= 2,
+           (value.hasPrefix("'") && value.hasSuffix("'"))
+            || (value.hasPrefix("\"") && value.hasSuffix("\"")) {
+            return String(value.dropFirst().dropLast())
+        }
+        return value
     }
 }
 
