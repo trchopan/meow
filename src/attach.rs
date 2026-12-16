@@ -39,19 +39,36 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
     let _attach_lock = ClientAttachLock::acquire(&host_id.to_string(), args.side)?;
     let client_id = load_or_create_client_identity()?;
     let transport_config = quic_transport_config()?;
+    if let Some(relay_url) = args.relay_url.as_ref() {
+        info!(
+            "using custom iroh relay: {}",
+            crate::relay::format_relay_url(relay_url)
+        );
+    }
     let endpoint = tokio::select! {
         signal = &mut shutdown_signal => {
             let name = signal?;
             info!("{name} received before client attach started");
             return Ok(());
         }
-        result = Endpoint::builder(presets::N0)
-            .transport_config(transport_config)
-            .secret_key(SecretKey::generate())
-            .alpns(vec![ALPN.to_vec()])
-            .bind() => result.context("failed to create iroh endpoint"),
+        result = crate::relay::apply_relay_mode(
+            Endpoint::builder(presets::N0)
+                .transport_config(transport_config)
+                .secret_key(SecretKey::generate())
+                .alpns(vec![ALPN.to_vec()]),
+            args.relay_url.as_ref(),
+        )
+        .bind() => result.context("failed to create iroh endpoint"),
     }?;
-    endpoint.online().await;
+    tokio::select! {
+        signal = &mut shutdown_signal => {
+            let name = signal?;
+            info!("{name} received while waiting for relay connection");
+            endpoint.close().await;
+            return Ok(());
+        }
+        _ = endpoint.online() => {}
+    }
 
     let connection = tokio::select! {
         signal = &mut shutdown_signal => {

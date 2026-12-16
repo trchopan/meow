@@ -72,6 +72,9 @@ pub(crate) struct HostArgs {
     /// Time the pointer must remain in the edge zone before switching.
     #[arg(long, default_value_t = DEFAULT_EDGE_DWELL_MS, value_parser = clap::value_parser!(u64).range(0..=10_000))]
     pub(crate) edge_dwell_ms: u64,
+    /// Custom iroh relay URL (e.g. https://relay.example.com).
+    #[arg(long, value_name = "URL", value_parser = crate::relay::parse_relay_url)]
+    pub(crate) relay_url: Option<iroh::RelayUrl>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -130,6 +133,9 @@ pub(crate) struct AttachArgs {
     pub(crate) input_overlay_position: OverlayPosition,
     #[arg(long, default_value_t = 1500)]
     pub(crate) input_overlay_idle_ms: u64,
+    /// Custom iroh relay URL (e.g. https://relay.example.com).
+    #[arg(long, value_name = "URL", value_parser = crate::relay::parse_relay_url)]
+    pub(crate) relay_url: Option<iroh::RelayUrl>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -144,4 +150,82 @@ pub(crate) struct OverlayUiArgs {
 pub(crate) struct ProbePointerLockArgs {
     #[arg(long, default_value_t = 10)]
     pub(crate) duration_secs: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_parses_optional_relay_url() {
+        let default_cli = Cli::try_parse_from(["meow", "host"]).expect("parse default host");
+        match default_cli.command {
+            Command::Host(args) => assert!(args.relay_url.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let custom_cli = Cli::try_parse_from([
+            "meow",
+            "host",
+            "--relay-url",
+            "https://aps1-1.relay.n0.iroh.link",
+        ])
+        .expect("parse host with custom relay");
+        match custom_cli.command {
+            Command::Host(args) => {
+                let url = args.relay_url.expect("relay url present");
+                assert_eq!(url.host_str(), Some("aps1-1.relay.n0.iroh.link"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["meow", "host", "--relay-url", "ftp://bad.example"]).is_err());
+    }
+
+    #[test]
+    fn attach_parses_optional_relay_url() {
+        let default_cli =
+            Cli::try_parse_from(["meow", "attach", "host123", "secret456", "--side", "right"])
+                .expect("parse default attach");
+        match default_cli.command {
+            Command::Attach(args) => assert!(args.relay_url.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let custom_cli = Cli::try_parse_from([
+            "meow",
+            "attach",
+            "host123",
+            "secret456",
+            "--side",
+            "left",
+            "--relay-url",
+            "https://relay.example.com:8443",
+        ])
+        .expect("parse attach with custom relay");
+        match custom_cli.command {
+            Command::Attach(args) => {
+                let url = args.relay_url.expect("relay url present");
+                assert_eq!(
+                    crate::relay::format_relay_url(&url),
+                    "https://relay.example.com:8443"
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "meow",
+                "attach",
+                "host123",
+                "secret456",
+                "--side",
+                "right",
+                "--relay-url",
+                "not-a-url",
+            ])
+            .is_err()
+        );
+    }
 }

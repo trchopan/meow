@@ -63,6 +63,7 @@ final class ModelsTests: XCTestCase {
         XCTAssertTrue(decoded.ok)
         let status = try XCTUnwrap(decoded.status)
         XCTAssertEqual(status.endpointId, "abc123endpoint")
+        XCTAssertNil(status.relayUrl)
         XCTAssertEqual(status.active, .right)
         XCTAssertEqual(status.pointerMode, .confine)
         XCTAssertEqual(status.attached, [.left, .right])
@@ -97,6 +98,135 @@ final class ModelsTests: XCTestCase {
             state.attachCommand(for: .left),
             "meow attach host-endpoint-id super-secret-token --side left"
         )
+        XCTAssertEqual(
+            state.attachCommand(for: .right, relayUrl: "https://relay.example.com/"),
+            "meow attach host-endpoint-id super-secret-token --side right --relay-url https://relay.example.com"
+        )
+    }
+
+    func testStatusPayloadDecodesCustomRelayUrlWhenPresent() throws {
+        let rawJson = """
+        {
+            "ok": true,
+            "message": "host daemon is running",
+            "status": {
+                "endpoint_id": "abc123endpoint",
+                "relay_url": "https://aps1-1.relay.n0.iroh.link",
+                "active": "local",
+                "pointer_mode": "edge_to_edge",
+                "attached": [],
+                "paths": {},
+                "captured_events": 0,
+                "normalized_events": 0,
+                "replay_failures": 0,
+                "capture_tap_user_disabled": 0,
+                "recovery_events": 0,
+                "captured_queue_full_mouse_dropped": 0,
+                "captured_queue_full_non_mouse_dropped": 0,
+                "writer_queue_full_dropped": 0,
+                "writer_queue_full_forced_local": 0,
+                "pointer_lock_active": false,
+                "pointer_tap_healthy": true,
+                "capture_tap_stopped": 0
+            }
+        }
+        """.data(using: .utf8)!
+
+        let decoded = try JSONDecoder().decode(IpcResponse.self, from: rawJson)
+        XCTAssertEqual(decoded.status?.relayUrl, "https://aps1-1.relay.n0.iroh.link")
+    }
+
+    func testAttachProfileDecodesLegacyJsonWithoutRelayUrl() throws {
+        let legacyJson = """
+        {
+            "hostId": "legacy-host",
+            "secret": "legacy-secret",
+            "side": "left",
+            "inputOverlay": true,
+            "overlayPosition": "bottom-left"
+        }
+        """.data(using: .utf8)!
+
+        let profile = try JSONDecoder().decode(AttachProfile.self, from: legacyJson)
+        XCTAssertEqual(profile.hostId, "legacy-host")
+        XCTAssertEqual(profile.secret, "legacy-secret")
+        XCTAssertEqual(profile.side, .left)
+        XCTAssertTrue(profile.inputOverlay)
+        XCTAssertEqual(profile.overlayPosition, .bottomLeft)
+        XCTAssertEqual(profile.relayUrl, "")
+        XCTAssertNil(profile.normalizedRelayUrl)
+    }
+
+    func testRelayUrlValidatorAcceptsValidAndRejectsInvalidUrls() {
+        XCTAssertNil(RelayUrlValidator.validate(""))
+        XCTAssertNil(RelayUrlValidator.validate("   "))
+        XCTAssertNil(RelayUrlValidator.validate("https://relay.example.com"))
+        XCTAssertNil(RelayUrlValidator.validate("https://relay.example.com:8443/"))
+        XCTAssertNil(RelayUrlValidator.validate("http://127.0.0.1:3340"))
+        XCTAssertNil(RelayUrlValidator.validate("https://aps1-1.relay.n0.iroh.link"))
+        XCTAssertNil(RelayUrlValidator.validate("https://aps1-1.relay.n0.iroh.link."))
+
+        XCTAssertEqual(
+            RelayUrlValidator.canonical("  https://relay.example.com/  "),
+            "https://relay.example.com"
+        )
+        XCTAssertEqual(
+            RelayUrlValidator.canonical("https://aps1-1.relay.n0.iroh.link."),
+            "https://aps1-1.relay.n0.iroh.link."
+        )
+        XCTAssertEqual(
+            RelayUrlValidator.displayHost("https://relay.example.com:8443"),
+            "relay.example.com:8443"
+        )
+
+        for invalid in [
+            "relay.example.com",
+            "wss://relay.example.com",
+            "ftp://relay.example.com",
+            "https://",
+            "https://user:pass@relay.example.com",
+            "https://relay.example.com/relay",
+            "https://relay.example.com?a=1",
+            "https://relay.example.com#frag"
+        ] {
+            XCTAssertNotNil(
+                RelayUrlValidator.validate(invalid),
+                "Expected invalid relay URL to fail validation: \(invalid)"
+            )
+        }
+    }
+
+    func testCliArgumentBuildersIncludeOptionalRelayUrl() {
+        XCTAssertEqual(MeowCliArguments.hostArguments(relayUrl: ""), ["host"])
+        XCTAssertEqual(
+            MeowCliArguments.hostArguments(relayUrl: "https://relay.example.com/"),
+            ["host", "--relay-url", "https://relay.example.com"]
+        )
+
+        let defaultProfile = AttachProfile(hostId: "host1", secret: "sec1", side: .right)
+        XCTAssertEqual(
+            MeowCliArguments.attachArguments(profile: defaultProfile),
+            ["attach", "host1", "sec1", "--side", "right"]
+        )
+
+        let customProfile = AttachProfile(
+            hostId: "host1",
+            secret: "sec1",
+            side: .left,
+            inputOverlay: true,
+            overlayPosition: .bottomRight,
+            relayUrl: "https://aps1-1.relay.n0.iroh.link/"
+        )
+        XCTAssertEqual(
+            MeowCliArguments.attachArguments(profile: customProfile),
+            [
+                "attach", "host1", "sec1",
+                "--side", "left",
+                "--relay-url", "https://aps1-1.relay.n0.iroh.link",
+                "--input-overlay",
+                "--input-overlay-position", "bottom-right"
+            ]
+        )
     }
 
     func testAttachCommandParserHandlesFullCommandAndRawTokens() {
@@ -106,18 +236,33 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(full?.hostId, "0123456789abcdef")
         XCTAssertEqual(full?.secret, "mySecret123")
         XCTAssertEqual(full?.side, .left)
+        XCTAssertNil(full?.relayUrl)
+        XCTAssertEqual(full?.isFullCommand, true)
+
+        let withRelay = AttachCommandParser.parse(
+            "meow attach 0123456789abcdef mySecret123 --side right --relay-url https://relay.example.com"
+        )
+        XCTAssertEqual(withRelay?.hostId, "0123456789abcdef")
+        XCTAssertEqual(withRelay?.secret, "mySecret123")
+        XCTAssertEqual(withRelay?.side, .right)
+        XCTAssertEqual(withRelay?.relayUrl, "https://relay.example.com")
+        XCTAssertEqual(withRelay?.isFullCommand, true)
 
         let equalsFlag = AttachCommandParser.parse(
-            "/usr/local/bin/meow attach --side=up hostXYZ secretABC --input-overlay"
+            "/usr/local/bin/meow attach --relay-url=https://aps1-1.relay.n0.iroh.link --side=up hostXYZ secretABC --input-overlay-position top-left --input-overlay"
         )
         XCTAssertEqual(equalsFlag?.hostId, "hostXYZ")
         XCTAssertEqual(equalsFlag?.secret, "secretABC")
         XCTAssertEqual(equalsFlag?.side, .up)
+        XCTAssertEqual(equalsFlag?.relayUrl, "https://aps1-1.relay.n0.iroh.link")
+        XCTAssertEqual(equalsFlag?.isFullCommand, true)
 
         let rawPair = AttachCommandParser.parse("hostOnly secretOnly")
         XCTAssertEqual(rawPair?.hostId, "hostOnly")
         XCTAssertEqual(rawPair?.secret, "secretOnly")
         XCTAssertNil(rawPair?.side)
+        XCTAssertNil(rawPair?.relayUrl)
+        XCTAssertEqual(rawPair?.isFullCommand, false)
 
         XCTAssertNil(AttachCommandParser.parse("meow attach onlyOneToken"))
     }

@@ -59,13 +59,20 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
 
     let host_secret_key = load_or_create_host_secret_key()?;
     let transport_config = quic_transport_config()?;
-    let endpoint = Endpoint::builder(presets::N0)
-        .transport_config(transport_config)
-        .secret_key(host_secret_key)
-        .alpns(vec![ALPN.to_vec(), crate::transfer::TRANSFER_ALPN.to_vec()])
-        .bind()
-        .await
-        .context("failed to create iroh endpoint")?;
+    let relay_url_display = args.relay_url.as_ref().map(crate::relay::format_relay_url);
+    if let Some(relay_url) = relay_url_display.as_deref() {
+        info!("using custom iroh relay: {relay_url}");
+    }
+    let endpoint = crate::relay::apply_relay_mode(
+        Endpoint::builder(presets::N0)
+            .transport_config(transport_config)
+            .secret_key(host_secret_key)
+            .alpns(vec![ALPN.to_vec(), crate::transfer::TRANSFER_ALPN.to_vec()]),
+        args.relay_url.as_ref(),
+    )
+    .bind()
+    .await
+    .context("failed to create iroh endpoint")?;
 
     let endpoint_id = endpoint.id();
     let state_path = host_state_path()?;
@@ -80,10 +87,15 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
         crate::blob::BlobRuntime::start(endpoint.clone(), "host", Some(transfer_registry.clone()))
             .await?;
 
-    print_host_ready(&endpoint_id.to_string(), &secret);
+    print_host_ready(
+        &endpoint_id.to_string(),
+        &secret,
+        relay_url_display.as_deref(),
+    );
 
     let state = HostState::new(
         endpoint_id,
+        relay_url_display,
         persisted_state.remote_pointer_mode,
         blob_runtime.clone(),
         transfer_registry.clone(),
@@ -168,10 +180,25 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
             blob_runtime.transfer_protocol(transfer_registry.clone())?,
         )
         .spawn();
-    endpoint.online().await;
 
     let shutdown_signal = wait_for_shutdown_signal();
     tokio::pin!(shutdown_signal);
+    if !state.shutdown_requested.load(Ordering::Relaxed) {
+        tokio::select! {
+            _ = endpoint.online() => {
+                info!("host iroh endpoint is online");
+            }
+            signal = &mut shutdown_signal => {
+                match signal {
+                    Ok(name) => info!("{name} received while waiting for relay, shutting down host"),
+                    Err(err) => warn!("failed waiting for shutdown signal; shutting down host: {err:#}"),
+                }
+                state.shutdown_requested.store(true, Ordering::Relaxed);
+                state.shutdown_notify.notify_waiters();
+            }
+            _ = state.shutdown_notify.notified() => {}
+        }
+    }
     if !state.shutdown_requested.load(Ordering::Relaxed) {
         tokio::select! {
             signal = &mut shutdown_signal => {
@@ -1854,5 +1881,51 @@ mod tests {
             state.runtime_stats.recovery_events.load(Ordering::Acquire),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn changing_relay_url_preserves_host_endpoint_id() {
+        let secret_key = iroh::SecretKey::generate();
+        let expected_id = iroh::EndpointId::from(secret_key.public());
+
+        let default_endpoint = crate::relay::apply_relay_mode(
+            Endpoint::builder(presets::N0)
+                .secret_key(secret_key.clone())
+                .alpns(vec![ALPN.to_vec()]),
+            None,
+        )
+        .bind()
+        .await
+        .expect("bind default relay endpoint");
+        assert_eq!(default_endpoint.id(), expected_id);
+        default_endpoint.close().await;
+
+        let relay_a = crate::relay::parse_relay_url("https://relay-a.example.invalid")
+            .expect("valid relay a");
+        let custom_a = crate::relay::apply_relay_mode(
+            Endpoint::builder(presets::N0)
+                .secret_key(secret_key.clone())
+                .alpns(vec![ALPN.to_vec()]),
+            Some(&relay_a),
+        )
+        .bind()
+        .await
+        .expect("bind custom relay a endpoint");
+        assert_eq!(custom_a.id(), expected_id);
+        custom_a.close().await;
+
+        let relay_b = crate::relay::parse_relay_url("https://relay-b.example.invalid")
+            .expect("valid relay b");
+        let custom_b = crate::relay::apply_relay_mode(
+            Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .alpns(vec![ALPN.to_vec()]),
+            Some(&relay_b),
+        )
+        .bind()
+        .await
+        .expect("bind custom relay b endpoint");
+        assert_eq!(custom_b.id(), expected_id);
+        custom_b.close().await;
     }
 }

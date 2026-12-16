@@ -5,9 +5,11 @@ public struct ConfigWindowView: View {
     @ObservedObject var appState: AppState
     public var onClose: (() -> Void)?
 
+    @State private var draftHostRelayUrl: String = ""
     @State private var draftHostId: String = ""
     @State private var draftSecret: String = ""
     @State private var draftSide: Side = .right
+    @State private var draftRelayUrl: String = ""
     @State private var draftOverlay: Bool = false
     @State private var draftOverlayPosition: OverlayPosition = .topRight
     @State private var showingResetIdentityConfirm: Bool = false
@@ -71,14 +73,17 @@ public struct ConfigWindowView: View {
             }
         }
         .padding(18)
-        .frame(width: 500, height: 450)
+        .frame(width: 520, height: 540)
         .onAppear {
             loadDraftFromState()
             appState.refreshAll()
             NSApp.setActivationPolicy(.accessory)
         }
         .onChange(of: appState.attachProfile) { _ in
-            loadDraftFromState()
+            loadAttachDraftFromState()
+        }
+        .onChange(of: appState.hostRelayUrl) { _ in
+            draftHostRelayUrl = appState.hostRelayUrl
         }
         .alert("Reset Host Identity?", isPresented: $showingResetIdentityConfirm) {
             Button("Reset Identity", role: .destructive) {
@@ -91,9 +96,15 @@ public struct ConfigWindowView: View {
     }
 
     private func loadDraftFromState() {
+        draftHostRelayUrl = appState.hostRelayUrl
+        loadAttachDraftFromState()
+    }
+
+    private func loadAttachDraftFromState() {
         draftHostId = appState.attachProfile.hostId
         draftSecret = appState.attachProfile.secret
         draftSide = appState.attachProfile.side
+        draftRelayUrl = appState.attachProfile.relayUrl
         draftOverlay = appState.attachProfile.inputOverlay
         draftOverlayPosition = appState.attachProfile.overlayPosition
     }
@@ -111,14 +122,27 @@ public struct ConfigWindowView: View {
 
     // MARK: - Host Setup Tab
 
+    private var hostRelayDraftError: String? {
+        RelayUrlValidator.validate(draftHostRelayUrl)
+    }
+
+    private var hostRelayDraftChanged: Bool {
+        RelayUrlValidator.canonical(draftHostRelayUrl) != RelayUrlValidator.canonical(appState.hostRelayUrl)
+    }
+
     private var hostSetupView: some View {
         let endpoint = appState.hostStatus?.endpointId ?? appState.persistedHostState?.endpointId ?? ""
         let secret = appState.persistedHostState?.attachSecret ?? ""
         let commandPreview = (!endpoint.isEmpty && !secret.isEmpty)
-            ? "meow attach \(endpoint) \(secret) --side \(appState.selectedCopySide.rawValue)"
+            ? MeowCliArguments.attachCommandString(
+                endpointId: endpoint,
+                secret: secret,
+                side: appState.selectedCopySide,
+                relayUrl: appState.effectiveHostRelayUrl
+            )
             : "Start Host daemon once to generate your Host Endpoint ID and Attach Secret."
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Share Host Connection Command")
                     .font(.headline)
@@ -145,6 +169,52 @@ public struct ConfigWindowView: View {
                 }
 
                 sideSelectorRow(title: "Remote Side:", selection: $appState.selectedCopySide)
+
+                LabeledContent("Custom Relay URL:") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            TextField(
+                                "",
+                                text: $draftHostRelayUrl,
+                                prompt: Text("https://relay.example.com (blank = default)")
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+
+                            Button("Save") {
+                                _ = appState.saveHostRelayUrl(draftHostRelayUrl)
+                            }
+                            .controlSize(.small)
+                            .disabled(hostRelayDraftError != nil || !hostRelayDraftChanged)
+
+                            if appState.hostRunning && (hostRelayDraftChanged || appState.hostRelayRestartRequired) {
+                                Button(hostRelayDraftChanged ? "Save & Restart" : "Restart Host") {
+                                    if appState.saveHostRelayUrl(draftHostRelayUrl) {
+                                        appState.restartHost {
+                                            appState.selectedWindowTab = .permissions
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                                .disabled(hostRelayDraftError != nil)
+                            }
+                        }
+
+                        if let err = hostRelayDraftError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundColor(.red)
+                        } else if appState.hostRelayRestartRequired {
+                            Text("Restart Host daemon to apply the saved relay URL. Host ID and secret stay unchanged.")
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                        } else {
+                            Text("Optional. Direct P2P stays enabled and dns.iroh.link is still used for discovery.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -247,6 +317,28 @@ public struct ConfigWindowView: View {
 
                 sideSelectorRow(title: "Relative Side:", selection: $draftSide)
 
+                LabeledContent("Custom Relay URL:") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField(
+                            "",
+                            text: $draftRelayUrl,
+                            prompt: Text("https://relay.example.com (blank = default)")
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.caption, design: .monospaced))
+
+                        if let err = attachRelayDraftError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundColor(.red)
+                        } else {
+                            Text("Optional. Must match the host relay when direct P2P is unavailable; dns.iroh.link is still used for discovery.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
                 Toggle("Show Input Overlay on Remote Screen", isOn: $draftOverlay)
 
                 if draftOverlay {
@@ -283,9 +375,14 @@ public struct ConfigWindowView: View {
         }
     }
 
+    private var attachRelayDraftError: String? {
+        RelayUrlValidator.validate(draftRelayUrl)
+    }
+
     private var isDraftValid: Bool {
         !draftHostId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !draftSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && attachRelayDraftError == nil
     }
 
     private func saveDraft() {
@@ -294,7 +391,8 @@ public struct ConfigWindowView: View {
             secret: draftSecret.trimmingCharacters(in: .whitespacesAndNewlines),
             side: draftSide,
             inputOverlay: draftOverlay,
-            overlayPosition: draftOverlayPosition
+            overlayPosition: draftOverlayPosition,
+            relayUrl: RelayUrlValidator.canonical(draftRelayUrl)
         )
         appState.saveAttachProfile(profile)
     }

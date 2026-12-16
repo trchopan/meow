@@ -241,6 +241,7 @@ pub(crate) struct PeerMessage {
 pub(crate) struct HostState {
     pub(crate) blob_runtime: Arc<crate::blob::BlobRuntime>,
     pub(crate) endpoint_id: EndpointId,
+    pub(crate) relay_url: Option<String>,
     pub(crate) transition_lock: Arc<Mutex<()>>,
     pub(crate) active_target: Arc<AtomicU8>,
     pub(crate) remote_pointer_mode: Arc<AtomicU8>,
@@ -267,6 +268,7 @@ pub(crate) struct HostState {
 impl HostState {
     pub(crate) fn new(
         endpoint_id: EndpointId,
+        relay_url: Option<String>,
         remote_pointer_mode: RemotePointerMode,
         blob_runtime: Arc<crate::blob::BlobRuntime>,
         transfer_registry: TransferRegistry,
@@ -274,6 +276,7 @@ impl HostState {
         Self {
             blob_runtime,
             endpoint_id,
+            relay_url,
             transition_lock: Arc::new(Mutex::new(())),
             active_target: Arc::new(AtomicU8::new(ActiveTarget::Local.to_u8())),
             remote_pointer_mode: Arc::new(AtomicU8::new(remote_pointer_mode.to_u8())),
@@ -302,6 +305,7 @@ impl HostState {
     pub(crate) fn new_for_test() -> Self {
         Self::new(
             EndpointId::from(iroh::SecretKey::generate().public()),
+            None,
             RemotePointerMode::EdgeToEdge,
             crate::blob::BlobRuntime::disabled(),
             Arc::new(Mutex::new(HashMap::new())),

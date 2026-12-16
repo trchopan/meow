@@ -66,6 +66,8 @@ impl fmt::Display for ConnectionPath {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct StatusPayload {
     pub(crate) endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relay_url: Option<String>,
     pub(crate) active: ActiveTarget,
     pub(crate) pointer_mode: RemotePointerMode,
     pub(crate) attached: Vec<Side>,
@@ -488,6 +490,7 @@ async fn status_payload(state: &HostState) -> StatusPayload {
     attached.sort_unstable_by_key(|side| side.release_bit());
     StatusPayload {
         endpoint_id: state.endpoint_id.to_string(),
+        relay_url: state.relay_url.clone(),
         active: ActiveTarget::from_u8(state.active_target.load(Ordering::Relaxed)),
         pointer_mode: RemotePointerMode::from_u8(state.remote_pointer_mode.load(Ordering::Relaxed)),
         attached,
@@ -716,6 +719,7 @@ mod tests {
     fn status_payload_round_trip_includes_paths_and_runtime_counters() {
         let payload = StatusPayload {
             endpoint_id: "endpoint".to_string(),
+            relay_url: Some("https://relay.example.com".to_string()),
             active: ActiveTarget::Right,
             pointer_mode: RemotePointerMode::Confine,
             attached: vec![Side::Left, Side::Right],
@@ -740,6 +744,10 @@ mod tests {
         let encoded = serde_json::to_vec(&payload).expect("serialize payload");
         let decoded: StatusPayload = serde_json::from_slice(&encoded).expect("deserialize payload");
 
+        assert_eq!(
+            decoded.relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
         assert_eq!(decoded.paths, payload.paths);
         assert_eq!(decoded.captured_queue_full_mouse_dropped, 11);
         assert_eq!(decoded.captured_queue_full_non_mouse_dropped, 7);
@@ -749,5 +757,31 @@ mod tests {
         assert!(decoded.pointer_lock_active);
         assert!(decoded.pointer_tap_healthy);
         assert_eq!(decoded.capture_tap_stopped, 2);
+    }
+
+    #[test]
+    fn status_payload_without_relay_url_deserializes_to_none() {
+        let raw = serde_json::json!({
+            "endpoint_id": "endpoint",
+            "active": "local",
+            "pointer_mode": "edge_to_edge",
+            "attached": [],
+            "paths": {},
+            "captured_events": 0,
+            "normalized_events": 0,
+            "replay_failures": 0,
+            "capture_tap_user_disabled": 0,
+            "recovery_events": 0,
+            "captured_queue_full_mouse_dropped": 0,
+            "captured_queue_full_non_mouse_dropped": 0,
+            "writer_queue_full_dropped": 0,
+            "writer_queue_full_forced_local": 0,
+            "pointer_lock_active": false,
+            "pointer_tap_healthy": true,
+            "capture_tap_stopped": 0
+        });
+        let decoded: StatusPayload =
+            serde_json::from_value(raw).expect("deserialize legacy status payload");
+        assert!(decoded.relay_url.is_none());
     }
 }

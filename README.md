@@ -131,8 +131,8 @@ make run-app
 
 `Meow.app` runs in the macOS menu bar (with no Dock icon) and supports:
 
-- **Host Mode**: Start/stop the host daemon, switch active target (`Local`, `Left`, `Right`, `Up`, `Down`), toggle pointer mode (`Edge-to-Edge` vs `Confine`), view connected peers and network paths (`Direct` vs `Relay`), copy the `meow attach` command, rotate the attach secret, or reset host identity.
-- **Attach Mode**: Connect to a remote host (with one-click clipboard parsing for `meow attach <id> <secret> --side <side>`), choose the relative side, and toggle the remote input overlay.
+- **Host Mode**: Start/stop the host daemon, switch active target (`Local`, `Left`, `Right`, `Up`, `Down`), toggle pointer mode (`Edge-to-Edge` vs `Confine`), configure an optional custom iroh relay URL, view connected peers and network paths (`Direct` vs `Relay`), copy the `meow attach` command, rotate the attach secret, or reset host identity.
+- **Attach Mode**: Connect to a remote host (with one-click clipboard parsing for `meow attach <id> <secret> --side <side> [--relay-url <url>]`), choose the relative side, configure an optional custom iroh relay URL, and toggle the remote input overlay.
 - **Guided Permissions**: Check and grant macOS Accessibility and Input Monitoring permissions and view recent process logs.
 
 ## Quick Start
@@ -178,6 +178,8 @@ Daemon and control commands:
 meow host
 # Optional: customize host edge activation.
 meow host --edge-zone-px 12 --edge-dwell-ms 150
+# Optional: use a custom iroh relay server.
+meow host --relay-url https://relay.example.com
 meow status
 meow stop
 meow local
@@ -194,6 +196,8 @@ Attach command:
 
 ```sh
 meow attach <host-id> <secret> --side <left|right|up|down>
+# Optional: use the same custom iroh relay server as the host.
+meow attach <host-id> <secret> --side right --relay-url https://relay.example.com
 ```
 
 The optional input overlay can be enabled on the attached machine:
@@ -204,6 +208,33 @@ meow attach <host-id> <secret> --side right --input-overlay
 
 Use `--input-overlay-position top-left|top-right|bottom-left|bottom-right` and
 `--input-overlay-idle-ms <milliseconds>` to configure its position and idle timeout.
+
+## Custom iroh Relay
+
+By default, `meow` uses iroh's default public relay servers. If public relays are blocked or unreachable on your network (for example, behind a corporate proxy or firewall), you can point both machines at a self-hosted or organization-approved iroh relay using `--relay-url`:
+
+1. Start the host with your custom relay URL:
+
+   ```sh
+   meow host --relay-url https://relay.example.com
+   ```
+
+   `meow host` prints a matching `meow attach ... --relay-url https://relay.example.com` command, and `meow status` displays the active `relay:` URL.
+
+2. Start attach on the remote machine with the same relay URL:
+
+   ```sh
+   meow attach <host-id> <secret> --side right --relay-url https://relay.example.com
+   ```
+
+In `Meow.app`, enter the same URL in **Custom Relay URL** under **Host Setup** on the host Mac and under **Attach Connection** on the remote Mac (or copy the generated `meow attach` command from Host Setup and paste it on the remote Mac to fill in the Host ID, secret, side, and relay URL automatically). Leave the field blank to use iroh's default relays.
+
+Notes:
+
+- **Direct connections stay enabled**: Configuring a custom relay only replaces the relay transport. Meow still attempts direct peer-to-peer connections and upgrades to direct when reachable, falling back to your custom relay when direct connections are unavailable.
+- **Host identity is preserved**: Adding, changing, or clearing the relay URL does not modify `host.key` or `host_state.json`, so your Host Endpoint ID and pairing secret stay unchanged.
+- **Host discovery still uses `dns.iroh.link`**: A custom relay does **not** replace `dns.iroh.link` for endpoint discovery. Both machines still need access to `dns.iroh.link` so the host can publish its endpoint record and the attach client can resolve the Host Endpoint ID. Support for connecting without public discovery is planned as a separate follow-up.
+- **URL format**: Use the base `https://` (or `http://` for local/internal relays) origin without a path, query string, or credentials (for example, `https://relay.example.com` or `https://relay.example.com:8443`). The hostname is preserved verbatim (no trailing dot is added or removed).
 
 ## Pointer Modes
 
