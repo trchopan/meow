@@ -48,10 +48,81 @@ public enum MeowPaths {
         stateDirectory().appendingPathComponent("host_state.json", isDirectory: false)
     }
 
+    public static func configURL() -> URL {
+        stateDirectory().appendingPathComponent("config.json", isDirectory: false)
+    }
+
     public static func loadPersistedHostState() -> PersistedHostState? {
         let url = hostStateURL()
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(PersistedHostState.self, from: data)
+    }
+
+    public static func loadConfig() -> AppConfig {
+        loadConfig(at: configURL())
+    }
+
+    public static func loadConfig(at url: URL) -> AppConfig {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(AppConfig.self, from: data) else {
+            return AppConfig()
+        }
+        return decoded
+    }
+
+    public static func saveConfig(_ config: AppConfig) throws {
+        try saveConfig(config, to: configURL())
+    }
+
+    public static func saveConfig(_ config: AppConfig, to url: URL) throws {
+        let fm = FileManager.default
+        let parent = url.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+
+        let tempURL = parent.appendingPathComponent(".\(url.lastPathComponent).tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to create temporary config file (errno \(errno))"]
+            )
+        }
+        do {
+            try data.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                var offset = 0
+                while offset < rawBuffer.count {
+                    let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(
+                            domain: NSPOSIXErrorDomain,
+                            code: Int(errno),
+                            userInfo: [NSLocalizedDescriptionKey: "Failed to write config file (errno \(errno))"]
+                        )
+                    }
+                    offset += written
+                }
+            }
+            _ = Darwin.fsync(fd)
+            Darwin.close(fd)
+            if Darwin.rename(tempURL.path, url.path) != 0 {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(errno),
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to replace config file (errno \(errno))"]
+                )
+            }
+        } catch {
+            Darwin.close(fd)
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
     }
 }
 

@@ -12,7 +12,7 @@ use crate::{
     host_mouse,
     model::{ActiveTarget, HostState, RemotePointerMode, Side},
     presentation::print_status_response,
-    state::{host_state_path, load_or_create_host_state, socket_path, write_host_state_file},
+    state::{load_config, save_config, socket_path},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +68,8 @@ pub(crate) struct StatusPayload {
     pub(crate) endpoint_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) relay_url: Option<String>,
+    #[serde(default)]
+    pub(crate) relay_auth_enabled: bool,
     pub(crate) active: ActiveTarget,
     pub(crate) pointer_mode: RemotePointerMode,
     pub(crate) attached: Vec<Side>,
@@ -234,7 +236,7 @@ async fn set_pointer_mode(state: &HostState, mode: RemotePointerMode) -> IpcResp
         .remote_pointer_mode
         .store(mode.to_u8(), Ordering::Relaxed);
 
-    match persist_pointer_mode(state.endpoint_id, mode) {
+    match persist_pointer_mode(mode) {
         Ok(()) => IpcResponse {
             ok: true,
             message: format!("set pointer mode to {mode}"),
@@ -248,11 +250,10 @@ async fn set_pointer_mode(state: &HostState, mode: RemotePointerMode) -> IpcResp
     }
 }
 
-fn persist_pointer_mode(endpoint_id: iroh::EndpointId, mode: RemotePointerMode) -> Result<()> {
-    let path = host_state_path()?;
-    let mut persisted = load_or_create_host_state(endpoint_id)?;
-    persisted.remote_pointer_mode = mode;
-    write_host_state_file(&path, &persisted)
+fn persist_pointer_mode(mode: RemotePointerMode) -> Result<()> {
+    let mut config = load_config()?;
+    config.host.pointer_mode = mode;
+    save_config(&config)
 }
 
 pub(crate) fn force_local_if_remote(state: &HostState, context: &str) -> bool {
@@ -491,6 +492,7 @@ async fn status_payload(state: &HostState) -> StatusPayload {
     StatusPayload {
         endpoint_id: state.endpoint_id.to_string(),
         relay_url: state.relay_url.clone(),
+        relay_auth_enabled: state.relay_auth_enabled,
         active: ActiveTarget::from_u8(state.active_target.load(Ordering::Relaxed)),
         pointer_mode: RemotePointerMode::from_u8(state.remote_pointer_mode.load(Ordering::Relaxed)),
         attached,
@@ -720,6 +722,7 @@ mod tests {
         let payload = StatusPayload {
             endpoint_id: "endpoint".to_string(),
             relay_url: Some("https://relay.example.com".to_string()),
+            relay_auth_enabled: true,
             active: ActiveTarget::Right,
             pointer_mode: RemotePointerMode::Confine,
             attached: vec![Side::Left, Side::Right],
@@ -748,6 +751,7 @@ mod tests {
             decoded.relay_url.as_deref(),
             Some("https://relay.example.com")
         );
+        assert!(decoded.relay_auth_enabled);
         assert_eq!(decoded.paths, payload.paths);
         assert_eq!(decoded.captured_queue_full_mouse_dropped, 11);
         assert_eq!(decoded.captured_queue_full_non_mouse_dropped, 7);
@@ -783,5 +787,6 @@ mod tests {
         let decoded: StatusPayload =
             serde_json::from_value(raw).expect("deserialize legacy status payload");
         assert!(decoded.relay_url.is_none());
+        assert!(!decoded.relay_auth_enabled);
     }
 }

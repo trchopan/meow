@@ -80,14 +80,7 @@ final class ModelsTests: XCTestCase {
             "schema_version": 1,
             "endpoint_id": "host-endpoint-id",
             "attach_secret": "super-secret-token",
-            "detach_key": "ctrl+alt+cmd+l",
-            "remote_pointer_mode": "edge_to_edge",
-            "paste_key": "ctrl+alt+cmd+v",
-            "copy_file_key": "ctrl+alt+cmd+c",
-            "up_key": "ctrl+alt+cmd+up",
-            "down_key": "ctrl+alt+cmd+down",
-            "left_key": "ctrl+alt+cmd+left",
-            "right_key": "ctrl+alt+cmd+right"
+            "detach_key": "ctrl+alt+cmd+l"
         }
         """.data(using: .utf8)!
 
@@ -97,10 +90,6 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(
             state.attachCommand(for: .left),
             "meow attach host-endpoint-id super-secret-token --side left"
-        )
-        XCTAssertEqual(
-            state.attachCommand(for: .right, relayUrl: "https://relay.example.com/"),
-            "meow attach host-endpoint-id super-secret-token --side right --relay-url https://relay.example.com"
         )
     }
 
@@ -136,25 +125,48 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(decoded.status?.relayUrl, "https://aps1-1.relay.n0.iroh.link")
     }
 
-    func testAttachProfileDecodesLegacyJsonWithoutRelayUrl() throws {
-        let legacyJson = """
+    func testAppConfigDefaultsAndRoundTripsWithRestrictivePermissions() throws {
+        let minimalJson = """
         {
-            "hostId": "legacy-host",
-            "secret": "legacy-secret",
-            "side": "left",
-            "inputOverlay": true,
-            "overlayPosition": "bottom-left"
+            "relay": {
+                "url": "https://relay.example.com",
+                "token": "secret-tok"
+            },
+            "host": {
+                "pointer_mode": "confine"
+            },
+            "attach": {
+                "host_id": "host-1",
+                "secret": "sec-1",
+                "side": "left"
+            }
         }
         """.data(using: .utf8)!
 
-        let profile = try JSONDecoder().decode(AttachProfile.self, from: legacyJson)
-        XCTAssertEqual(profile.hostId, "legacy-host")
-        XCTAssertEqual(profile.secret, "legacy-secret")
-        XCTAssertEqual(profile.side, .left)
-        XCTAssertTrue(profile.inputOverlay)
-        XCTAssertEqual(profile.overlayPosition, .bottomLeft)
-        XCTAssertEqual(profile.relayUrl, "")
-        XCTAssertNil(profile.normalizedRelayUrl)
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: minimalJson)
+        XCTAssertEqual(decoded.relay.url, "https://relay.example.com")
+        XCTAssertEqual(decoded.relay.token, "secret-tok")
+        XCTAssertEqual(decoded.host.pointerMode, .confine)
+        XCTAssertEqual(decoded.host.edgeZonePx, 12)
+        XCTAssertEqual(decoded.host.detachKey, "ctrl+alt+cmd+u")
+        XCTAssertEqual(decoded.attach.hostId, "host-1")
+        XCTAssertEqual(decoded.attach.secret, "sec-1")
+        XCTAssertEqual(decoded.attach.side, .left)
+        XCTAssertEqual(decoded.attach.overlayPosition, .topRight)
+        XCTAssertEqual(decoded.attach.inputOverlayIdleMs, 1500)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meow-config-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let configURL = tempDir.appendingPathComponent("config.json")
+
+        try MeowPaths.saveConfig(decoded, to: configURL)
+        let reloaded = MeowPaths.loadConfig(at: configURL)
+        XCTAssertEqual(reloaded, decoded)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: configURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o600)
     }
 
     func testRelayUrlValidatorAcceptsValidAndRejectsInvalidUrls() {
@@ -196,36 +208,23 @@ final class ModelsTests: XCTestCase {
         }
     }
 
-    func testCliArgumentBuildersIncludeOptionalRelayUrl() {
-        XCTAssertEqual(MeowCliArguments.hostArguments(relayUrl: ""), ["host"])
-        XCTAssertEqual(
-            MeowCliArguments.hostArguments(relayUrl: "https://relay.example.com/"),
-            ["host", "--relay-url", "https://relay.example.com"]
-        )
+    func testCliArgumentBuildersUseSharedConfigFile() {
+        XCTAssertEqual(MeowCliArguments.hostArguments(), ["host"])
 
-        let defaultProfile = AttachProfile(hostId: "host1", secret: "sec1", side: .right)
-        XCTAssertEqual(
-            MeowCliArguments.attachArguments(profile: defaultProfile),
-            ["attach", "host1", "sec1", "--side", "right"]
-        )
-
-        let customProfile = AttachProfile(
+        let profile = AttachProfile(
             hostId: "host1",
             secret: "sec1",
             side: .left,
             inputOverlay: true,
-            overlayPosition: .bottomRight,
-            relayUrl: "https://aps1-1.relay.n0.iroh.link/"
+            overlayPosition: .bottomRight
         )
         XCTAssertEqual(
-            MeowCliArguments.attachArguments(profile: customProfile),
-            [
-                "attach", "host1", "sec1",
-                "--side", "left",
-                "--relay-url", "https://aps1-1.relay.n0.iroh.link",
-                "--input-overlay",
-                "--input-overlay-position", "bottom-right"
-            ]
+            MeowCliArguments.attachArguments(profile: profile),
+            ["attach", "host1", "sec1", "--side", "left"]
+        )
+        XCTAssertEqual(
+            MeowCliArguments.attachCommandString(endpointId: "host1", secret: "sec1", side: .right),
+            "meow attach host1 sec1 --side right"
         )
     }
 
@@ -406,5 +405,72 @@ final class ModelsTests: XCTestCase {
         let fdDelta = openFDCount() - startFDs
         XCTAssertLessThan(cpuDelta, 0.3, "Early pipe EOF must not spin CPU")
         XCTAssertLessThanOrEqual(fdDelta, 2, "Repeated child exits must not leak pipe FDs")
+    }
+
+    func testRelayTokenValidatorRejectsInvalidValuesWithoutLeaking() throws {
+        XCTAssertNil(RelayTokenValidator.validate("", relayUrl: ""))
+        XCTAssertNil(RelayTokenValidator.validate("   ", relayUrl: ""))
+        XCTAssertNil(RelayTokenValidator.validate("abc-123_XYZ.=", relayUrl: "https://relay.example.com"))
+        XCTAssertEqual(RelayTokenValidator.normalizedOptional("  tok-1  "), "tok-1")
+        XCTAssertNil(RelayTokenValidator.normalizedOptional("   "))
+
+        XCTAssertNotNil(RelayTokenValidator.validate("secret-tok", relayUrl: ""))
+        for invalid in ["bad token", "bad\ttoken", "bad\r\nheader", "non-ascii-é"] {
+            let err = try XCTUnwrap(RelayTokenValidator.validate(invalid, relayUrl: "https://relay.example.com"))
+            XCTAssertFalse(err.contains(invalid), "validation error must not leak token value")
+        }
+    }
+
+    func testStatusPayloadRelayAuthEnabledDefaultsFalseAndDecodesTrue() throws {
+        let baseJSON = """
+        {
+            "endpoint_id": "endpoint",
+            "relay_url": "https://relay.example.com",
+            "active": "local",
+            "pointer_mode": "edge_to_edge",
+            "attached": [],
+            "paths": {},
+            "captured_events": 0,
+            "normalized_events": 0,
+            "replay_failures": 0,
+            "capture_tap_user_disabled": 0,
+            "recovery_events": 0,
+            "captured_queue_full_mouse_dropped": 0,
+            "captured_queue_full_non_mouse_dropped": 0,
+            "writer_queue_full_dropped": 0,
+            "writer_queue_full_forced_local": 0,
+            "pointer_lock_active": false,
+            "pointer_tap_healthy": true,
+            "capture_tap_stopped": 0
+        }
+        """.data(using: .utf8)!
+        let legacyDecoded = try JSONDecoder().decode(StatusPayload.self, from: baseJSON)
+        XCTAssertFalse(legacyDecoded.relayAuthEnabled)
+
+        let authJSON = """
+        {
+            "endpoint_id": "endpoint",
+            "relay_url": "https://relay.example.com",
+            "relay_auth_enabled": true,
+            "active": "local",
+            "pointer_mode": "edge_to_edge",
+            "attached": [],
+            "paths": {},
+            "captured_events": 0,
+            "normalized_events": 0,
+            "replay_failures": 0,
+            "capture_tap_user_disabled": 0,
+            "recovery_events": 0,
+            "captured_queue_full_mouse_dropped": 0,
+            "captured_queue_full_non_mouse_dropped": 0,
+            "writer_queue_full_dropped": 0,
+            "writer_queue_full_forced_local": 0,
+            "pointer_lock_active": false,
+            "pointer_tap_healthy": true,
+            "capture_tap_stopped": 0
+        }
+        """.data(using: .utf8)!
+        let authDecoded = try JSONDecoder().decode(StatusPayload.self, from: authJSON)
+        XCTAssertTrue(authDecoded.relayAuthEnabled)
     }
 }

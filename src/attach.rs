@@ -25,7 +25,7 @@ use crate::{
         read_framed_with_clipboard_size, read_framed_with_limit, send_client_feedback,
         write_framed,
     },
-    state::{ClientAttachLock, load_or_create_client_identity},
+    state::{ClientAttachLock, load_config, load_or_create_client_identity},
 };
 
 const EDGE_TOLERANCE_PX: i32 = 2;
@@ -39,11 +39,15 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
     let _attach_lock = ClientAttachLock::acquire(&host_id.to_string(), args.side)?;
     let client_id = load_or_create_client_identity()?;
     let transport_config = quic_transport_config()?;
-    if let Some(relay_url) = args.relay_url.as_ref() {
-        info!(
-            "using custom iroh relay: {}",
-            crate::relay::format_relay_url(relay_url)
-        );
+    let config = load_config()?;
+    let relay = crate::relay::load_relay_config(&config.relay)?;
+    if let Some(relay_url) = relay.url.as_ref() {
+        let formatted = crate::relay::format_relay_url(relay_url);
+        if relay.token.is_some() {
+            info!("using custom iroh relay with auth token: {formatted}");
+        } else {
+            info!("using custom iroh relay: {formatted}");
+        }
     }
     let endpoint = tokio::select! {
         signal = &mut shutdown_signal => {
@@ -56,7 +60,8 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
                 .transport_config(transport_config)
                 .secret_key(SecretKey::generate())
                 .alpns(vec![ALPN.to_vec()]),
-            args.relay_url.as_ref(),
+            relay.url.as_ref(),
+            relay.token.as_deref(),
         )
         .bind() => result.context("failed to create iroh endpoint"),
     }?;
@@ -141,9 +146,11 @@ pub(crate) async fn run_attach(args: AttachArgs) -> Result<()> {
     let mut test_drop_sequence = args.test_drop_sequence;
     let mut replay_failures = ReplayFailureReporter::default();
     let mut input_overlay = InputOverlay::start(
-        args.input_overlay,
-        args.input_overlay_position,
-        args.input_overlay_idle_ms,
+        args.input_overlay || config.attach.input_overlay,
+        args.input_overlay_position
+            .unwrap_or(config.attach.input_overlay_position),
+        args.input_overlay_idle_ms
+            .unwrap_or(config.attach.input_overlay_idle_ms),
     );
 
     let mut probe_completed = false;

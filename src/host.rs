@@ -37,7 +37,7 @@ use crate::{
         MAX_AUTH_MSG_SIZE, MAX_CLIPBOARD_MSG_SIZE, MAX_FEEDBACK_MSG_SIZE, ModifierFlags, WireEvent,
         WireKey, quic_transport_config, read_framed_with_limit, write_framed,
     },
-    state::{host_state_path, load_or_create_host_secret_key, load_or_create_host_state},
+    state::{config_path, load_config, load_or_create_host_secret_key, load_or_create_host_state},
 };
 
 const MAX_REPLAY_FAILURE_REPORT_COUNT: u64 = 1_000_000;
@@ -59,27 +59,36 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
 
     let host_secret_key = load_or_create_host_secret_key()?;
     let transport_config = quic_transport_config()?;
-    let relay_url_display = args.relay_url.as_ref().map(crate::relay::format_relay_url);
+    let config_file = config_path()?;
+    let config = load_config()?;
+    let chords = config
+        .host
+        .parse_chords()
+        .with_context(|| format!("in {}", config_file.display()))?;
+    let relay = crate::relay::load_relay_config(&config.relay)?;
+    let relay_url_display = relay.url.as_ref().map(crate::relay::format_relay_url);
+    let relay_auth_enabled = relay.token.is_some();
     if let Some(relay_url) = relay_url_display.as_deref() {
-        info!("using custom iroh relay: {relay_url}");
+        if relay_auth_enabled {
+            info!("using custom iroh relay with auth token: {relay_url}");
+        } else {
+            info!("using custom iroh relay: {relay_url}");
+        }
     }
     let endpoint = crate::relay::apply_relay_mode(
         Endpoint::builder(presets::N0)
             .transport_config(transport_config)
             .secret_key(host_secret_key)
             .alpns(vec![ALPN.to_vec(), crate::transfer::TRANSFER_ALPN.to_vec()]),
-        args.relay_url.as_ref(),
+        relay.url.as_ref(),
+        relay.token.as_deref(),
     )
     .bind()
     .await
     .context("failed to create iroh endpoint")?;
 
     let endpoint_id = endpoint.id();
-    let state_path = host_state_path()?;
     let persisted_state = load_or_create_host_state(endpoint_id)?;
-    let chords = persisted_state
-        .parse_chords()
-        .with_context(|| format!("in {}", state_path.display()))?;
     let secret = persisted_state.attach_secret;
 
     let transfer_registry = Arc::new(Mutex::new(HashMap::new()));
@@ -91,12 +100,14 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
         &endpoint_id.to_string(),
         &secret,
         relay_url_display.as_deref(),
+        relay_auth_enabled,
     );
 
     let state = HostState::new(
         endpoint_id,
         relay_url_display,
-        persisted_state.remote_pointer_mode,
+        relay_auth_enabled,
+        config.host.pointer_mode,
         blob_runtime.clone(),
         transfer_registry.clone(),
     );
@@ -110,7 +121,9 @@ pub(crate) async fn run_host(args: HostArgs) -> Result<()> {
     } else {
         let mouse_delta_tx = input_tx.clone();
         let grab_state = state.clone();
-        let edge_config = HostEdgeConfig::new(args.edge_zone_px, args.edge_dwell_ms);
+        let edge_zone_px = args.edge_zone_px.unwrap_or(config.host.edge_zone_px);
+        let edge_dwell_ms = args.edge_dwell_ms.unwrap_or(config.host.edge_dwell_ms);
+        let edge_config = HostEdgeConfig::new(edge_zone_px, edge_dwell_ms);
         std::thread::spawn(move || {
             if let Err(err) = run_input_grab(
                 input_tx,
@@ -1893,6 +1906,7 @@ mod tests {
                 .secret_key(secret_key.clone())
                 .alpns(vec![ALPN.to_vec()]),
             None,
+            None,
         )
         .bind()
         .await
@@ -1907,6 +1921,7 @@ mod tests {
                 .secret_key(secret_key.clone())
                 .alpns(vec![ALPN.to_vec()]),
             Some(&relay_a),
+            None,
         )
         .bind()
         .await
@@ -1921,6 +1936,7 @@ mod tests {
                 .secret_key(secret_key)
                 .alpns(vec![ALPN.to_vec()]),
             Some(&relay_b),
+            Some("relay-token"),
         )
         .bind()
         .await
