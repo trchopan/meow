@@ -336,7 +336,7 @@ public struct PopoverView: View {
                         )
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                        if let relay = appState.attachProfile.normalizedRelayUrl {
+                        if let relay = appState.normalizedHostRelayUrl {
                             Text("Relay: \(RelayUrlValidator.displayHost(relay))")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)

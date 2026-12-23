@@ -150,6 +150,7 @@ public enum IpcCommand: Encodable, Equatable {
 public struct StatusPayload: Codable, Equatable {
     public let endpointId: String
     public let relayUrl: String?
+    public let relayAuthEnabled: Bool
     public let active: ActiveTarget
     public let pointerMode: RemotePointerMode
     public let attached: [Side]
@@ -170,6 +171,7 @@ public struct StatusPayload: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case endpointId = "endpoint_id"
         case relayUrl = "relay_url"
+        case relayAuthEnabled = "relay_auth_enabled"
         case active
         case pointerMode = "pointer_mode"
         case attached
@@ -188,6 +190,29 @@ public struct StatusPayload: Codable, Equatable {
         case captureTapStopped = "capture_tap_stopped"
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.endpointId = try container.decode(String.self, forKey: .endpointId)
+        self.relayUrl = try container.decodeIfPresent(String.self, forKey: .relayUrl)
+        self.relayAuthEnabled = try container.decodeIfPresent(Bool.self, forKey: .relayAuthEnabled) ?? false
+        self.active = try container.decode(ActiveTarget.self, forKey: .active)
+        self.pointerMode = try container.decode(RemotePointerMode.self, forKey: .pointerMode)
+        self.attached = try container.decode([Side].self, forKey: .attached)
+        self.paths = try container.decode([String: ConnectionPath].self, forKey: .paths)
+        self.capturedEvents = try container.decode(UInt64.self, forKey: .capturedEvents)
+        self.normalizedEvents = try container.decode(UInt64.self, forKey: .normalizedEvents)
+        self.replayFailures = try container.decode(UInt64.self, forKey: .replayFailures)
+        self.captureTapUserDisabled = try container.decode(UInt64.self, forKey: .captureTapUserDisabled)
+        self.recoveryEvents = try container.decode(UInt64.self, forKey: .recoveryEvents)
+        self.capturedQueueFullMouseDropped = try container.decode(UInt64.self, forKey: .capturedQueueFullMouseDropped)
+        self.capturedQueueFullNonMouseDropped = try container.decode(UInt64.self, forKey: .capturedQueueFullNonMouseDropped)
+        self.writerQueueFullDropped = try container.decode(UInt64.self, forKey: .writerQueueFullDropped)
+        self.writerQueueFullForcedLocal = try container.decode(UInt64.self, forKey: .writerQueueFullForcedLocal)
+        self.pointerLockActive = try container.decode(Bool.self, forKey: .pointerLockActive)
+        self.pointerTapHealthy = try container.decode(Bool.self, forKey: .pointerTapHealthy)
+        self.captureTapStopped = try container.decode(UInt64.self, forKey: .captureTapStopped)
+    }
+
     public func connectionPath(for side: Side) -> ConnectionPath {
         paths[side.rawValue] ?? .unknown
     }
@@ -203,21 +228,63 @@ public struct PersistedHostState: Codable, Equatable {
     public let schemaVersion: UInt8
     public let endpointId: String
     public let attachSecret: String
-    public let detachKey: String
-    public let remotePointerMode: RemotePointerMode?
-    public let pasteKey: String?
-    public let copyFileKey: String?
-    public let upKey: String?
-    public let downKey: String?
-    public let leftKey: String?
-    public let rightKey: String?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case endpointId = "endpoint_id"
         case attachSecret = "attach_secret"
+    }
+
+    public func attachCommand(for side: Side) -> String {
+        MeowCliArguments.attachCommandString(
+            endpointId: endpointId,
+            secret: attachSecret,
+            side: side
+        )
+    }
+}
+
+public struct RelayConfig: Codable, Equatable {
+    public var url: String?
+    public var token: String?
+
+    public init(url: String? = nil, token: String? = nil) {
+        self.url = url
+        self.token = token
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.url = try container.decodeIfPresent(String.self, forKey: .url)
+        self.token = try container.decodeIfPresent(String.self, forKey: .token)
+    }
+
+    public var normalizedUrl: String? {
+        RelayUrlValidator.normalizedOptional(url)
+    }
+
+    public var normalizedToken: String? {
+        RelayTokenValidator.normalizedOptional(token)
+    }
+}
+
+public struct HostConfig: Codable, Equatable {
+    public var edgeZonePx: UInt32
+    public var edgeDwellMs: UInt64
+    public var pointerMode: RemotePointerMode
+    public var detachKey: String
+    public var pasteKey: String
+    public var copyFileKey: String
+    public var upKey: String
+    public var downKey: String
+    public var leftKey: String
+    public var rightKey: String
+
+    enum CodingKeys: String, CodingKey {
+        case edgeZonePx = "edge_zone_px"
+        case edgeDwellMs = "edge_dwell_ms"
+        case pointerMode = "pointer_mode"
         case detachKey = "detach_key"
-        case remotePointerMode = "remote_pointer_mode"
         case pasteKey = "paste_key"
         case copyFileKey = "copy_file_key"
         case upKey = "up_key"
@@ -226,13 +293,65 @@ public struct PersistedHostState: Codable, Equatable {
         case rightKey = "right_key"
     }
 
-    public func attachCommand(for side: Side, relayUrl: String? = nil) -> String {
-        MeowCliArguments.attachCommandString(
-            endpointId: endpointId,
-            secret: attachSecret,
-            side: side,
-            relayUrl: relayUrl
-        )
+    public init(
+        edgeZonePx: UInt32 = 12,
+        edgeDwellMs: UInt64 = 150,
+        pointerMode: RemotePointerMode = .edgeToEdge,
+        detachKey: String = "ctrl+alt+cmd+u",
+        pasteKey: String = "ctrl+alt+cmd+p",
+        copyFileKey: String = "ctrl+alt+cmd+y",
+        upKey: String = "ctrl+alt+cmd+k",
+        downKey: String = "ctrl+alt+cmd+j",
+        leftKey: String = "ctrl+alt+cmd+h",
+        rightKey: String = "ctrl+alt+cmd+l"
+    ) {
+        self.edgeZonePx = edgeZonePx
+        self.edgeDwellMs = edgeDwellMs
+        self.pointerMode = pointerMode
+        self.detachKey = detachKey
+        self.pasteKey = pasteKey
+        self.copyFileKey = copyFileKey
+        self.upKey = upKey
+        self.downKey = downKey
+        self.leftKey = leftKey
+        self.rightKey = rightKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.edgeZonePx = try container.decodeIfPresent(UInt32.self, forKey: .edgeZonePx) ?? 12
+        self.edgeDwellMs = try container.decodeIfPresent(UInt64.self, forKey: .edgeDwellMs) ?? 150
+        self.pointerMode = try container.decodeIfPresent(RemotePointerMode.self, forKey: .pointerMode) ?? .edgeToEdge
+        self.detachKey = try container.decodeIfPresent(String.self, forKey: .detachKey) ?? "ctrl+alt+cmd+u"
+        self.pasteKey = try container.decodeIfPresent(String.self, forKey: .pasteKey) ?? "ctrl+alt+cmd+p"
+        self.copyFileKey = try container.decodeIfPresent(String.self, forKey: .copyFileKey) ?? "ctrl+alt+cmd+y"
+        self.upKey = try container.decodeIfPresent(String.self, forKey: .upKey) ?? "ctrl+alt+cmd+k"
+        self.downKey = try container.decodeIfPresent(String.self, forKey: .downKey) ?? "ctrl+alt+cmd+j"
+        self.leftKey = try container.decodeIfPresent(String.self, forKey: .leftKey) ?? "ctrl+alt+cmd+h"
+        self.rightKey = try container.decodeIfPresent(String.self, forKey: .rightKey) ?? "ctrl+alt+cmd+l"
+    }
+}
+
+public struct AppConfig: Codable, Equatable {
+    public var relay: RelayConfig
+    public var host: HostConfig
+    public var attach: AttachProfile
+
+    public init(
+        relay: RelayConfig = RelayConfig(),
+        host: HostConfig = HostConfig(),
+        attach: AttachProfile = AttachProfile()
+    ) {
+        self.relay = relay
+        self.host = host
+        self.attach = attach
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.relay = try container.decodeIfPresent(RelayConfig.self, forKey: .relay) ?? RelayConfig()
+        self.host = try container.decodeIfPresent(HostConfig.self, forKey: .host) ?? HostConfig()
+        self.attach = try container.decodeIfPresent(AttachProfile.self, forKey: .attach) ?? AttachProfile()
     }
 }
 
@@ -300,47 +419,61 @@ public enum RelayUrlValidator {
     }
 }
 
-public enum MeowCliArguments {
-    public static func hostArguments(relayUrl: String) -> [String] {
-        var args = ["host"]
-        if let normalized = RelayUrlValidator.normalizedOptional(relayUrl) {
-            args.append("--relay-url")
-            args.append(normalized)
+public enum RelayTokenValidator {
+    public static func canonical(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func normalizedOptional(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = canonical(raw)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Returns a human-readable validation error (never echoing the token), or `nil` when valid.
+    public static func validate(_ raw: String, relayUrl: String) -> String? {
+        let trimmed = canonical(raw)
+        guard !trimmed.isEmpty else { return nil }
+
+        if RelayUrlValidator.normalizedOptional(relayUrl) == nil {
+            return "Relay token requires a Custom Relay URL"
         }
-        return args
+
+        for scalar in trimmed.unicodeScalars {
+            if !scalar.isASCII {
+                return "Relay token must contain only printable ASCII characters"
+            }
+            let value = scalar.value
+            if value <= 0x20 || value == 0x7F {
+                return "Relay token must not contain whitespace or control characters"
+            }
+        }
+
+        return nil
+    }
+}
+
+public enum MeowCliArguments {
+    public static func hostArguments() -> [String] {
+        ["host"]
     }
 
     public static func attachArguments(profile: AttachProfile) -> [String] {
-        var args = [
+        [
             "attach",
             profile.hostId.trimmingCharacters(in: .whitespacesAndNewlines),
             profile.secret.trimmingCharacters(in: .whitespacesAndNewlines),
             "--side",
             profile.side.rawValue
         ]
-        if let relayUrl = profile.normalizedRelayUrl {
-            args.append("--relay-url")
-            args.append(relayUrl)
-        }
-        if profile.inputOverlay {
-            args.append("--input-overlay")
-            args.append("--input-overlay-position")
-            args.append(profile.overlayPosition.rawValue)
-        }
-        return args
     }
 
     public static func attachCommandString(
         endpointId: String,
         secret: String,
-        side: Side,
-        relayUrl: String? = nil
+        side: Side
     ) -> String {
-        var command = "meow attach \(endpointId) \(secret) --side \(side.rawValue)"
-        if let normalized = RelayUrlValidator.normalizedOptional(relayUrl) {
-            command += " --relay-url \(normalized)"
-        }
-        return command
+        "meow attach \(endpointId) \(secret) --side \(side.rawValue)"
     }
 }
 
@@ -350,7 +483,7 @@ public struct AttachProfile: Codable, Equatable {
     public var side: Side
     public var inputOverlay: Bool
     public var overlayPosition: OverlayPosition
-    public var relayUrl: String
+    public var inputOverlayIdleMs: UInt64
 
     public init(
         hostId: String = "",
@@ -358,23 +491,23 @@ public struct AttachProfile: Codable, Equatable {
         side: Side = .right,
         inputOverlay: Bool = false,
         overlayPosition: OverlayPosition = .topRight,
-        relayUrl: String = ""
+        inputOverlayIdleMs: UInt64 = 1500
     ) {
         self.hostId = hostId
         self.secret = secret
         self.side = side
         self.inputOverlay = inputOverlay
         self.overlayPosition = overlayPosition
-        self.relayUrl = relayUrl
+        self.inputOverlayIdleMs = inputOverlayIdleMs
     }
 
     enum CodingKeys: String, CodingKey {
-        case hostId
+        case hostId = "host_id"
         case secret
         case side
-        case inputOverlay
-        case overlayPosition
-        case relayUrl
+        case inputOverlay = "input_overlay"
+        case overlayPosition = "input_overlay_position"
+        case inputOverlayIdleMs = "input_overlay_idle_ms"
     }
 
     public init(from decoder: Decoder) throws {
@@ -384,11 +517,7 @@ public struct AttachProfile: Codable, Equatable {
         self.side = try container.decodeIfPresent(Side.self, forKey: .side) ?? .right
         self.inputOverlay = try container.decodeIfPresent(Bool.self, forKey: .inputOverlay) ?? false
         self.overlayPosition = try container.decodeIfPresent(OverlayPosition.self, forKey: .overlayPosition) ?? .topRight
-        self.relayUrl = try container.decodeIfPresent(String.self, forKey: .relayUrl) ?? ""
-    }
-
-    public var normalizedRelayUrl: String? {
-        RelayUrlValidator.normalizedOptional(relayUrl)
+        self.inputOverlayIdleMs = try container.decodeIfPresent(UInt64.self, forKey: .inputOverlayIdleMs) ?? 1500
     }
 
     public var isConfigured: Bool {

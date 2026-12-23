@@ -6,10 +6,12 @@ public struct ConfigWindowView: View {
     public var onClose: (() -> Void)?
 
     @State private var draftHostRelayUrl: String = ""
+    @State private var draftHostRelayToken: String = ""
     @State private var draftHostId: String = ""
     @State private var draftSecret: String = ""
     @State private var draftSide: Side = .right
     @State private var draftRelayUrl: String = ""
+    @State private var draftRelayToken: String = ""
     @State private var draftOverlay: Bool = false
     @State private var draftOverlayPosition: OverlayPosition = .topRight
     @State private var showingResetIdentityConfirm: Bool = false
@@ -73,17 +75,14 @@ public struct ConfigWindowView: View {
             }
         }
         .padding(18)
-        .frame(width: 520, height: 540)
+        .frame(width: 520, height: 590)
         .onAppear {
             loadDraftFromState()
             appState.refreshAll()
             NSApp.setActivationPolicy(.accessory)
         }
-        .onChange(of: appState.attachProfile) { _ in
-            loadAttachDraftFromState()
-        }
-        .onChange(of: appState.hostRelayUrl) { _ in
-            draftHostRelayUrl = appState.hostRelayUrl
+        .onChange(of: appState.config) { _ in
+            loadDraftFromState()
         }
         .alert("Reset Host Identity?", isPresented: $showingResetIdentityConfirm) {
             Button("Reset Identity", role: .destructive) {
@@ -97,16 +96,18 @@ public struct ConfigWindowView: View {
 
     private func loadDraftFromState() {
         draftHostRelayUrl = appState.hostRelayUrl
+        draftHostRelayToken = appState.hostRelayToken
         loadAttachDraftFromState()
     }
 
     private func loadAttachDraftFromState() {
-        draftHostId = appState.attachProfile.hostId
-        draftSecret = appState.attachProfile.secret
-        draftSide = appState.attachProfile.side
-        draftRelayUrl = appState.attachProfile.relayUrl
-        draftOverlay = appState.attachProfile.inputOverlay
-        draftOverlayPosition = appState.attachProfile.overlayPosition
+        draftHostId = appState.config.attach.hostId
+        draftSecret = appState.config.attach.secret
+        draftSide = appState.config.attach.side
+        draftRelayUrl = appState.hostRelayUrl
+        draftRelayToken = appState.hostRelayToken
+        draftOverlay = appState.config.attach.inputOverlay
+        draftOverlayPosition = appState.config.attach.overlayPosition
     }
 
     // MARK: - Shared Side Selector
@@ -124,10 +125,12 @@ public struct ConfigWindowView: View {
 
     private var hostRelayDraftError: String? {
         RelayUrlValidator.validate(draftHostRelayUrl)
+            ?? RelayTokenValidator.validate(draftHostRelayToken, relayUrl: draftHostRelayUrl)
     }
 
     private var hostRelayDraftChanged: Bool {
         RelayUrlValidator.canonical(draftHostRelayUrl) != RelayUrlValidator.canonical(appState.hostRelayUrl)
+            || RelayTokenValidator.canonical(draftHostRelayToken) != RelayTokenValidator.canonical(appState.hostRelayToken)
     }
 
     private var hostSetupView: some View {
@@ -137,8 +140,7 @@ public struct ConfigWindowView: View {
             ? MeowCliArguments.attachCommandString(
                 endpointId: endpoint,
                 secret: secret,
-                side: appState.selectedCopySide,
-                relayUrl: appState.effectiveHostRelayUrl
+                side: appState.selectedCopySide
             )
             : "Start Host daemon once to generate your Host Endpoint ID and Attach Secret."
 
@@ -172,24 +174,42 @@ public struct ConfigWindowView: View {
 
                 LabeledContent("Custom Relay URL:") {
                     VStack(alignment: .leading, spacing: 4) {
+                        TextField(
+                            "",
+                            text: $draftHostRelayUrl,
+                            prompt: Text("https://relay.example.com (blank = default)")
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.caption, design: .monospaced))
+                    }
+                }
+
+                LabeledContent("Relay Token:") {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            TextField(
+                            SecureField(
                                 "",
-                                text: $draftHostRelayUrl,
-                                prompt: Text("https://relay.example.com (blank = default)")
+                                text: $draftHostRelayToken,
+                                prompt: Text("Optional bearer token (not copied)")
                             )
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.caption, design: .monospaced))
 
                             Button("Save") {
-                                _ = appState.saveHostRelayUrl(draftHostRelayUrl)
+                                _ = appState.saveHostRelayConfig(
+                                    url: draftHostRelayUrl,
+                                    token: draftHostRelayToken
+                                )
                             }
                             .controlSize(.small)
                             .disabled(hostRelayDraftError != nil || !hostRelayDraftChanged)
 
                             if appState.hostRunning && (hostRelayDraftChanged || appState.hostRelayRestartRequired) {
                                 Button(hostRelayDraftChanged ? "Save & Restart" : "Restart Host") {
-                                    if appState.saveHostRelayUrl(draftHostRelayUrl) {
+                                    if appState.saveHostRelayConfig(
+                                        url: draftHostRelayUrl,
+                                        token: draftHostRelayToken
+                                    ) {
                                         appState.restartHost {
                                             appState.selectedWindowTab = .permissions
                                         }
@@ -205,11 +225,11 @@ public struct ConfigWindowView: View {
                                 .font(.caption2)
                                 .foregroundColor(.red)
                         } else if appState.hostRelayRestartRequired {
-                            Text("Restart Host daemon to apply the saved relay URL. Host ID and secret stay unchanged.")
+                            Text("Restart Host daemon to apply the saved relay settings. Host ID and secret stay unchanged.")
                                 .font(.caption2)
                                 .foregroundColor(.orange)
                         } else {
-                            Text("Optional. Direct P2P stays enabled and dns.iroh.link is still used for discovery.")
+                            Text("Optional. Saved to shared config.json (override with MEOW_RELAY_URL / MEOW_RELAY_TOKEN). dns.iroh.link is still used for discovery.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -327,7 +347,7 @@ public struct ConfigWindowView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.caption, design: .monospaced))
 
-                        if let err = attachRelayDraftError {
+                        if let err = RelayUrlValidator.validate(draftRelayUrl) {
                             Text(err)
                                 .font(.caption2)
                                 .foregroundColor(.red)
@@ -335,6 +355,24 @@ public struct ConfigWindowView: View {
                             Text("Optional. Must match the host relay when direct P2P is unavailable; dns.iroh.link is still used for discovery.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                LabeledContent("Relay Token:") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SecureField(
+                            "",
+                            text: $draftRelayToken,
+                            prompt: Text("Optional bearer token (shared config.json)")
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.caption, design: .monospaced))
+
+                        if let err = RelayTokenValidator.validate(draftRelayToken, relayUrl: draftRelayUrl) {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundColor(.red)
                         }
                     }
                 }
@@ -377,6 +415,7 @@ public struct ConfigWindowView: View {
 
     private var attachRelayDraftError: String? {
         RelayUrlValidator.validate(draftRelayUrl)
+            ?? RelayTokenValidator.validate(draftRelayToken, relayUrl: draftRelayUrl)
     }
 
     private var isDraftValid: Bool {
@@ -392,9 +431,13 @@ public struct ConfigWindowView: View {
             side: draftSide,
             inputOverlay: draftOverlay,
             overlayPosition: draftOverlayPosition,
-            relayUrl: RelayUrlValidator.canonical(draftRelayUrl)
+            inputOverlayIdleMs: appState.config.attach.inputOverlayIdleMs
         )
-        appState.saveAttachProfile(profile)
+        _ = appState.saveAttachAndRelay(
+            profile: profile,
+            relayUrl: draftRelayUrl,
+            relayToken: draftRelayToken
+        )
     }
 
     // MARK: - Permissions & Logs Tab

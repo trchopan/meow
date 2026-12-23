@@ -12,9 +12,20 @@ public final class AppState: ObservableObject {
     @Published public var hostStatus: StatusPayload?
     @Published public var persistedHostState: PersistedHostState?
     @Published public var selectedCopySide: Side = .right
-    @Published public var hostRelayUrl: String = ""
+    @Published public var config: AppConfig
 
-    @Published public var attachProfile: AttachProfile
+    public var hostRelayUrl: String {
+        config.relay.url ?? ""
+    }
+
+    public var hostRelayToken: String {
+        config.relay.token ?? ""
+    }
+
+    public var attachProfile: AttachProfile {
+        get { config.attach }
+        set { config.attach = newValue }
+    }
     @Published public var attachRunning: Bool = false
     @Published public var attachConnected: Bool = false
 
@@ -40,17 +51,18 @@ public final class AppState: ObservableObject {
     private var lastPermissionCheck: Date?
     private var cachedHostStateSignature: FileSignature?
     private var hasLoadedHostStateCache: Bool = false
+    private var cachedConfigSignature: FileSignature?
+    private var hasLoadedConfigCache: Bool = false
     private var isPopoverVisible: Bool = false
     private var isConfigWindowVisible: Bool = false
     private var isRefreshingHostStatus: Bool = false
+    private var launchedHostRelayToken: String?
 
     private var isUIVisible: Bool {
         isPopoverVisible || isConfigWindowVisible
     }
 
-    private static let attachProfileKey = "sh.meow.app.attachProfile"
     private static let operatingModeKey = "sh.meow.app.operatingMode"
-    private static let hostRelayUrlKey = "sh.meow.app.hostRelayUrl"
     private static let backgroundPermissionRefreshInterval: TimeInterval = 30.0
     private static let logTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -64,16 +76,7 @@ public final class AppState: ObservableObject {
             self.mode = savedMode
         }
 
-        if let savedHostRelay = defaults.string(forKey: Self.hostRelayUrlKey) {
-            self.hostRelayUrl = RelayUrlValidator.canonical(savedHostRelay)
-        }
-
-        if let data = defaults.data(forKey: Self.attachProfileKey),
-           let decoded = try? JSONDecoder().decode(AttachProfile.self, from: data) {
-            self.attachProfile = decoded
-        } else {
-            self.attachProfile = AttachProfile()
-        }
+        self.config = MeowPaths.loadConfig()
 
         setupProcessCallbacks()
         refreshAll(force: true)
@@ -135,6 +138,7 @@ public final class AppState: ObservableObject {
     public func refreshAll(force: Bool = false) {
         refreshPermissionsIfNeeded(force: force)
         refreshPersistedHostState(force: force)
+        refreshConfig(force: force)
         refreshHostStatus()
     }
 
@@ -164,6 +168,21 @@ public final class AppState: ObservableObject {
         let latest: PersistedHostState? = signature == nil ? nil : MeowPaths.loadPersistedHostState()
         if persistedHostState != latest {
             persistedHostState = latest
+        }
+    }
+
+    private func refreshConfig(force: Bool) {
+        let url = MeowPaths.configURL()
+        let signature = Self.fileSignature(for: url)
+        if !force && hasLoadedConfigCache && signature == cachedConfigSignature {
+            return
+        }
+        cachedConfigSignature = signature
+        hasLoadedConfigCache = true
+
+        let latest = signature == nil ? AppConfig() : MeowPaths.loadConfig(at: url)
+        if config != latest {
+            config = latest
         }
     }
 
@@ -270,6 +289,10 @@ public final class AppState: ObservableObject {
         RelayUrlValidator.normalizedOptional(hostRelayUrl)
     }
 
+    public var normalizedHostRelayToken: String? {
+        RelayTokenValidator.normalizedOptional(hostRelayToken)
+    }
+
     public var effectiveHostRelayUrl: String? {
         if hostRunning {
             return RelayUrlValidator.normalizedOptional(hostStatus?.relayUrl)
@@ -277,31 +300,77 @@ public final class AppState: ObservableObject {
         return normalizedHostRelayUrl
     }
 
+    public var effectiveHostRelayAuthEnabled: Bool {
+        if hostRunning {
+            return hostStatus?.relayAuthEnabled ?? false
+        }
+        return normalizedHostRelayToken != nil
+    }
+
     public var hostRelayRestartRequired: Bool {
         guard hostRunning else { return false }
-        let active = RelayUrlValidator.normalizedOptional(hostStatus?.relayUrl) ?? ""
-        let saved = normalizedHostRelayUrl ?? ""
-        return active != saved
+        let activeUrl = RelayUrlValidator.normalizedOptional(hostStatus?.relayUrl) ?? ""
+        let savedUrl = normalizedHostRelayUrl ?? ""
+        if activeUrl != savedUrl {
+            return true
+        }
+        let activeAuth = hostStatus?.relayAuthEnabled ?? false
+        let savedAuth = normalizedHostRelayToken != nil
+        if activeAuth != savedAuth {
+            return true
+        }
+        if let launchedHostRelayToken, launchedHostRelayToken != (normalizedHostRelayToken ?? "") {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    public func saveConfig(_ updated: AppConfig) -> Bool {
+        do {
+            try MeowPaths.saveConfig(updated)
+            config = updated
+            cachedConfigSignature = Self.fileSignature(for: MeowPaths.configURL())
+            hasLoadedConfigCache = true
+            return true
+        } catch {
+            errorMessage = "Failed to save config.json: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    public func saveHostRelayConfig(url rawUrl: String, token rawToken: String) -> Bool {
+        if let validationError = RelayUrlValidator.validate(rawUrl) {
+            errorMessage = validationError
+            return false
+        }
+        if let tokenError = RelayTokenValidator.validate(rawToken, relayUrl: rawUrl) {
+            errorMessage = tokenError
+            return false
+        }
+        let canonicalUrl = RelayUrlValidator.canonical(rawUrl)
+        let canonicalToken = RelayTokenValidator.canonical(rawToken)
+        var updated = config
+        updated.relay.url = canonicalUrl.isEmpty ? nil : canonicalUrl
+        updated.relay.token = canonicalToken.isEmpty ? nil : canonicalToken
+        guard saveConfig(updated) else { return false }
+        errorMessage = nil
+        if hostRelayRestartRequired {
+            showTransientBanner("Saved relay settings to config.json — restart Host daemon to apply")
+        } else if canonicalUrl.isEmpty {
+            showTransientBanner("Host relay reset to default public relays")
+        } else if canonicalToken.isEmpty {
+            showTransientBanner("Saved custom relay URL to config.json")
+        } else {
+            showTransientBanner("Saved custom relay URL and token to config.json")
+        }
+        return true
     }
 
     @discardableResult
     public func saveHostRelayUrl(_ raw: String) -> Bool {
-        if let validationError = RelayUrlValidator.validate(raw) {
-            errorMessage = validationError
-            return false
-        }
-        let canonical = RelayUrlValidator.canonical(raw)
-        hostRelayUrl = canonical
-        defaults.set(canonical, forKey: Self.hostRelayUrlKey)
-        errorMessage = nil
-        if hostRelayRestartRequired {
-            showTransientBanner("Saved relay URL — restart Host daemon to apply")
-        } else if canonical.isEmpty {
-            showTransientBanner("Host relay reset to default public relays")
-        } else {
-            showTransientBanner("Saved custom Host relay URL")
-        }
-        return true
+        saveHostRelayConfig(url: raw, token: hostRelayToken)
     }
 
     public func startHost(openPermissionsWindow: () -> Void) {
@@ -318,6 +387,11 @@ public final class AppState: ObservableObject {
             openConfigurationWindow(tab: .host)
             return
         }
+        if let tokenError = RelayTokenValidator.validate(hostRelayToken, relayUrl: hostRelayUrl) {
+            errorMessage = tokenError
+            openConfigurationWindow(tab: .host)
+            return
+        }
 
         errorMessage = nil
         if attachRunning {
@@ -328,10 +402,13 @@ public final class AppState: ObservableObject {
         }
         defaults.set(OperatingMode.host.rawValue, forKey: Self.operatingModeKey)
 
-        let args = MeowCliArguments.hostArguments(relayUrl: hostRelayUrl)
+        let args = MeowCliArguments.hostArguments()
+        let token = normalizedHostRelayToken
         do {
             try processController.startLongRunning(arguments: args)
-            appendLog("Started `meow \(args.joined(separator: " "))`")
+            launchedHostRelayToken = token ?? ""
+            let authNote = token != nil ? " (with relay auth token)" : ""
+            appendLog("Started `meow \(args.joined(separator: " "))`\(authNote)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.refreshAll(force: true)
             }
@@ -429,8 +506,7 @@ public final class AppState: ObservableObject {
         let command = MeowCliArguments.attachCommandString(
             endpointId: endpoint,
             secret: secret,
-            side: targetSide,
-            relayUrl: effectiveHostRelayUrl
+            side: targetSide
         )
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
@@ -470,10 +546,33 @@ public final class AppState: ObservableObject {
     // MARK: - Attach Actions
 
     public func saveAttachProfile(_ profile: AttachProfile) {
-        attachProfile = profile
-        if let encoded = try? JSONEncoder().encode(profile) {
-            defaults.set(encoded, forKey: Self.attachProfileKey)
+        var updated = config
+        updated.attach = profile
+        _ = saveConfig(updated)
+    }
+
+    public func saveAttachAndRelay(
+        profile: AttachProfile,
+        relayUrl rawUrl: String,
+        relayToken rawToken: String
+    ) -> Bool {
+        if let validationError = RelayUrlValidator.validate(rawUrl) {
+            errorMessage = validationError
+            return false
         }
+        if let tokenError = RelayTokenValidator.validate(rawToken, relayUrl: rawUrl) {
+            errorMessage = tokenError
+            return false
+        }
+        let canonicalUrl = RelayUrlValidator.canonical(rawUrl)
+        let canonicalToken = RelayTokenValidator.canonical(rawToken)
+        var updated = config
+        updated.attach = profile
+        updated.relay.url = canonicalUrl.isEmpty ? nil : canonicalUrl
+        updated.relay.token = canonicalToken.isEmpty ? nil : canonicalToken
+        guard saveConfig(updated) else { return false }
+        errorMessage = nil
+        return true
     }
 
     public func parseAttachCommandFromClipboard() -> Bool {
@@ -483,22 +582,20 @@ public final class AppState: ObservableObject {
             return false
         }
 
-        var updated = attachProfile
-        updated.hostId = parsed.hostId
-        updated.secret = parsed.secret
+        var updated = config
+        updated.attach.hostId = parsed.hostId
+        updated.attach.secret = parsed.secret
         if let side = parsed.side {
-            updated.side = side
+            updated.attach.side = side
         }
         if let relayUrl = parsed.relayUrl {
             if let validationError = RelayUrlValidator.validate(relayUrl) {
                 errorMessage = validationError
                 return false
             }
-            updated.relayUrl = RelayUrlValidator.canonical(relayUrl)
-        } else if parsed.isFullCommand {
-            updated.relayUrl = ""
+            updated.relay.url = RelayUrlValidator.canonical(relayUrl)
         }
-        saveAttachProfile(updated)
+        guard saveConfig(updated) else { return false }
         errorMessage = nil
         showTransientBanner(
             parsed.relayUrl != nil
@@ -523,8 +620,14 @@ public final class AppState: ObservableObject {
             return
         }
 
-        if let validationError = RelayUrlValidator.validate(attachProfile.relayUrl) {
+        if let validationError = RelayUrlValidator.validate(hostRelayUrl) {
             errorMessage = validationError
+            selectedWindowTab = .attach
+            openWindow(.attach)
+            return
+        }
+        if let tokenError = RelayTokenValidator.validate(hostRelayToken, relayUrl: hostRelayUrl) {
+            errorMessage = tokenError
             selectedWindowTab = .attach
             openWindow(.attach)
             return
@@ -538,13 +641,15 @@ public final class AppState: ObservableObject {
         defaults.set(OperatingMode.attach.rawValue, forKey: Self.operatingModeKey)
 
         let args = MeowCliArguments.attachArguments(profile: attachProfile)
+        let relayToken = normalizedHostRelayToken
 
         do {
             try processController.startLongRunning(arguments: args)
             attachRunning = true
             attachConnected = false
-            let relayNote = attachProfile.normalizedRelayUrl.map { " via \($0)" } ?? ""
-            appendLog("Starting `meow attach` as \(attachProfile.side.rawValue)\(relayNote)...")
+            let relayNote = normalizedHostRelayUrl.map { " via \($0)" } ?? ""
+            let authNote = relayToken != nil ? " (with relay auth token)" : ""
+            appendLog("Starting `meow attach` as \(attachProfile.side.rawValue)\(relayNote)\(authNote)...")
         } catch {
             attachRunning = false
             attachConnected = false

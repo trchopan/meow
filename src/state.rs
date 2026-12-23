@@ -9,18 +9,39 @@ use iroh::{EndpointId, SecretKey};
 use rand::{Rng, distributions::Alphanumeric, thread_rng};
 use serde::{Deserialize, Serialize};
 
+use crate::cli::OverlayPosition;
 use crate::input::{
-    DEFAULT_COPY_FILE_KEY, DEFAULT_DETACH_KEY, DEFAULT_DOWN_KEY, DEFAULT_LEFT_KEY,
-    DEFAULT_PASTE_KEY, DEFAULT_RIGHT_KEY, DEFAULT_UP_KEY, DetachChord, default_copy_file_key,
-    default_detach_key, default_down_key, default_left_key, default_paste_key, default_right_key,
-    default_up_key, parse_copy_file_chord, parse_detach_chord, parse_directional_chord,
-    parse_paste_chord,
+    DEFAULT_COPY_FILE_KEY, DEFAULT_DETACH_KEY, DEFAULT_DOWN_KEY, DEFAULT_EDGE_DWELL_MS,
+    DEFAULT_EDGE_ZONE_PX, DEFAULT_LEFT_KEY, DEFAULT_PASTE_KEY, DEFAULT_RIGHT_KEY, DEFAULT_UP_KEY,
+    DetachChord, default_copy_file_key, default_detach_key, default_down_key, default_left_key,
+    default_paste_key, default_right_key, default_up_key, parse_copy_file_chord,
+    parse_detach_chord, parse_directional_chord, parse_paste_chord,
 };
 use crate::model::{RemotePointerMode, Side};
 use crate::presentation::{print_identity_reset_complete, print_rotate_secret_complete};
 
 fn default_remote_pointer_mode() -> RemotePointerMode {
     RemotePointerMode::EdgeToEdge
+}
+
+fn default_edge_zone_px() -> u32 {
+    DEFAULT_EDGE_ZONE_PX
+}
+
+fn default_edge_dwell_ms() -> u64 {
+    DEFAULT_EDGE_DWELL_MS
+}
+
+fn default_attach_side() -> Side {
+    Side::Right
+}
+
+fn default_overlay_position() -> OverlayPosition {
+    OverlayPosition::TopRight
+}
+
+fn default_overlay_idle_ms() -> u64 {
+    1500
 }
 
 #[derive(Debug, Clone)]
@@ -34,23 +55,72 @@ pub(crate) struct ShortcutChords {
     pub(crate) right: DetachChord,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct PersistedHostState {
-    pub(crate) schema_version: u8,
-    pub(crate) endpoint_id: String,
-    pub(crate) attach_secret: String,
-    pub(crate) detach_key: String,
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RelayConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct HostConfig {
+    #[serde(default = "default_edge_zone_px")]
+    pub(crate) edge_zone_px: u32,
+    #[serde(default = "default_edge_dwell_ms")]
+    pub(crate) edge_dwell_ms: u64,
     #[serde(default = "default_remote_pointer_mode")]
-    pub(crate) remote_pointer_mode: RemotePointerMode,
+    pub(crate) pointer_mode: RemotePointerMode,
+    #[serde(default = "default_detach_key")]
+    pub(crate) detach_key: String,
+    #[serde(default = "default_paste_key")]
     pub(crate) paste_key: String,
+    #[serde(default = "default_copy_file_key")]
     pub(crate) copy_file_key: String,
+    #[serde(default = "default_up_key")]
     pub(crate) up_key: String,
+    #[serde(default = "default_down_key")]
     pub(crate) down_key: String,
+    #[serde(default = "default_left_key")]
     pub(crate) left_key: String,
+    #[serde(default = "default_right_key")]
     pub(crate) right_key: String,
 }
 
-impl PersistedHostState {
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            edge_zone_px: default_edge_zone_px(),
+            edge_dwell_ms: default_edge_dwell_ms(),
+            pointer_mode: default_remote_pointer_mode(),
+            detach_key: default_detach_key(),
+            paste_key: default_paste_key(),
+            copy_file_key: default_copy_file_key(),
+            up_key: default_up_key(),
+            down_key: default_down_key(),
+            left_key: default_left_key(),
+            right_key: default_right_key(),
+        }
+    }
+}
+
+impl HostConfig {
+    pub(crate) fn validate_edge_settings(&self) -> Result<()> {
+        if !(1..=1000).contains(&self.edge_zone_px) {
+            bail!(
+                "invalid host.edge_zone_px {}: must be in 1..=1000",
+                self.edge_zone_px
+            );
+        }
+        if self.edge_dwell_ms > 10_000 {
+            bail!(
+                "invalid host.edge_dwell_ms {}: must be in 0..=10000",
+                self.edge_dwell_ms
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn parse_chords(&self) -> Result<ShortcutChords> {
         let detach = parse_detach_chord(&self.detach_key)
             .with_context(|| format!("invalid detach_key {:?}", self.detach_key))?;
@@ -97,6 +167,71 @@ impl PersistedHostState {
             right,
         })
     }
+
+    fn fill_empty_shortcuts(&mut self) -> bool {
+        let mut changed = false;
+        for (value, default) in [
+            (&mut self.detach_key, DEFAULT_DETACH_KEY),
+            (&mut self.paste_key, DEFAULT_PASTE_KEY),
+            (&mut self.copy_file_key, DEFAULT_COPY_FILE_KEY),
+            (&mut self.up_key, DEFAULT_UP_KEY),
+            (&mut self.down_key, DEFAULT_DOWN_KEY),
+            (&mut self.left_key, DEFAULT_LEFT_KEY),
+            (&mut self.right_key, DEFAULT_RIGHT_KEY),
+        ] {
+            if value.trim().is_empty() {
+                *value = default.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AttachConfig {
+    #[serde(default)]
+    pub(crate) host_id: String,
+    #[serde(default)]
+    pub(crate) secret: String,
+    #[serde(default = "default_attach_side")]
+    pub(crate) side: Side,
+    #[serde(default)]
+    pub(crate) input_overlay: bool,
+    #[serde(default = "default_overlay_position")]
+    pub(crate) input_overlay_position: OverlayPosition,
+    #[serde(default = "default_overlay_idle_ms")]
+    pub(crate) input_overlay_idle_ms: u64,
+}
+
+impl Default for AttachConfig {
+    fn default() -> Self {
+        Self {
+            host_id: String::new(),
+            secret: String::new(),
+            side: default_attach_side(),
+            input_overlay: false,
+            input_overlay_position: default_overlay_position(),
+            input_overlay_idle_ms: default_overlay_idle_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AppConfig {
+    #[serde(default)]
+    pub(crate) relay: RelayConfigFile,
+    #[serde(default)]
+    pub(crate) host: HostConfig,
+    #[serde(default)]
+    pub(crate) attach: AttachConfig,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PersistedHostState {
+    pub(crate) schema_version: u8,
+    pub(crate) endpoint_id: String,
+    pub(crate) attach_secret: String,
 }
 
 pub(crate) fn app_data_dir() -> Result<PathBuf> {
@@ -207,6 +342,38 @@ impl ClientAttachLock {
     }
 }
 
+pub(crate) fn config_path() -> Result<PathBuf> {
+    Ok(app_data_dir()?.join("config.json"))
+}
+
+pub(crate) fn load_config() -> Result<AppConfig> {
+    load_config_at(&config_path()?)
+}
+
+pub(crate) fn load_config_at(path: &Path) -> Result<AppConfig> {
+    if !path.exists() {
+        return Ok(AppConfig::default());
+    }
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut config: AppConfig = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    config.host.fill_empty_shortcuts();
+    config
+        .host
+        .validate_edge_settings()
+        .with_context(|| format!("in {}", path.display()))?;
+    Ok(config)
+}
+
+pub(crate) fn save_config(config: &AppConfig) -> Result<()> {
+    write_config_file(&config_path()?, config)
+}
+
+pub(crate) fn write_config_file(path: &Path, config: &AppConfig) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(config)?;
+    write_file_atomic(path, &bytes)
+}
+
 pub(crate) fn host_key_path() -> Result<PathBuf> {
     Ok(app_data_dir()?.join("host.key"))
 }
@@ -287,9 +454,6 @@ pub(crate) fn load_or_create_host_state(endpoint_id: EndpointId) -> Result<Persi
         let state: PersistedHostState = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse {}", state_path.display()))?;
         let (state, repaired) = repair_host_state_for_endpoint(state, endpoint_id);
-        state
-            .parse_chords()
-            .with_context(|| format!("in {}", state_path.display()))?;
         if repaired {
             write_host_state_file(&state_path, &state)?;
         }
@@ -297,17 +461,9 @@ pub(crate) fn load_or_create_host_state(endpoint_id: EndpointId) -> Result<Persi
     }
 
     let state = PersistedHostState {
-        schema_version: 1,
+        schema_version: 2,
         endpoint_id: endpoint_id.to_string(),
         attach_secret: random_secret(),
-        detach_key: default_detach_key(),
-        remote_pointer_mode: default_remote_pointer_mode(),
-        paste_key: default_paste_key(),
-        copy_file_key: default_copy_file_key(),
-        up_key: default_up_key(),
-        down_key: default_down_key(),
-        left_key: default_left_key(),
-        right_key: default_right_key(),
     };
     write_host_state_file(&state_path, &state)?;
     Ok(state)
@@ -402,21 +558,6 @@ fn repair_host_state_for_endpoint(
         changed = true;
     }
 
-    for (value, default) in [
-        (&mut state.detach_key, DEFAULT_DETACH_KEY),
-        (&mut state.paste_key, DEFAULT_PASTE_KEY),
-        (&mut state.copy_file_key, DEFAULT_COPY_FILE_KEY),
-        (&mut state.up_key, DEFAULT_UP_KEY),
-        (&mut state.down_key, DEFAULT_DOWN_KEY),
-        (&mut state.left_key, DEFAULT_LEFT_KEY),
-        (&mut state.right_key, DEFAULT_RIGHT_KEY),
-    ] {
-        if value.trim().is_empty() {
-            *value = default.to_string();
-            changed = true;
-        }
-    }
-
     (state, changed)
 }
 
@@ -429,51 +570,27 @@ mod tests {
     }
 
     #[test]
-    fn repair_fills_missing_secret_and_detach_key() {
+    fn repair_fills_missing_secret() {
         let endpoint_id = sample_endpoint_id();
         let state = PersistedHostState {
-            schema_version: 1,
+            schema_version: 2,
             endpoint_id: endpoint_id.to_string(),
             attach_secret: "   ".to_string(),
-            detach_key: " ".to_string(),
-            remote_pointer_mode: RemotePointerMode::Confine,
-            paste_key: " ".to_string(),
-            copy_file_key: " ".to_string(),
-            up_key: " ".to_string(),
-            down_key: " ".to_string(),
-            left_key: " ".to_string(),
-            right_key: " ".to_string(),
         };
 
         let (repaired, changed) = repair_host_state_for_endpoint(state, endpoint_id);
 
         assert!(changed);
         assert!(!repaired.attach_secret.trim().is_empty());
-        assert_eq!(repaired.detach_key, default_detach_key());
-        assert_eq!(repaired.paste_key, default_paste_key());
-        assert_eq!(repaired.copy_file_key, default_copy_file_key());
-        assert_eq!(repaired.up_key, default_up_key());
-        assert_eq!(repaired.down_key, default_down_key());
-        assert_eq!(repaired.left_key, default_left_key());
-        assert_eq!(repaired.right_key, default_right_key());
-        assert_eq!(repaired.remote_pointer_mode, RemotePointerMode::Confine);
     }
 
     #[test]
     fn repair_updates_endpoint_id_when_mismatched() {
         let endpoint_id = sample_endpoint_id();
         let state = PersistedHostState {
-            schema_version: 1,
+            schema_version: 2,
             endpoint_id: "old-endpoint".to_string(),
             attach_secret: "secret".to_string(),
-            detach_key: default_detach_key(),
-            remote_pointer_mode: default_remote_pointer_mode(),
-            paste_key: default_paste_key(),
-            copy_file_key: default_copy_file_key(),
-            up_key: default_up_key(),
-            down_key: default_down_key(),
-            left_key: default_left_key(),
-            right_key: default_right_key(),
         };
 
         let (repaired, changed) = repair_host_state_for_endpoint(state, endpoint_id);
@@ -486,17 +603,9 @@ mod tests {
     fn repair_keeps_valid_state_unchanged() {
         let endpoint_id = sample_endpoint_id();
         let state = PersistedHostState {
-            schema_version: 1,
+            schema_version: 2,
             endpoint_id: endpoint_id.to_string(),
             attach_secret: "already-good".to_string(),
-            detach_key: default_detach_key(),
-            remote_pointer_mode: default_remote_pointer_mode(),
-            paste_key: default_paste_key(),
-            copy_file_key: default_copy_file_key(),
-            up_key: default_up_key(),
-            down_key: default_down_key(),
-            left_key: default_left_key(),
-            right_key: default_right_key(),
         };
 
         let (repaired, changed) = repair_host_state_for_endpoint(state, endpoint_id);
@@ -504,72 +613,114 @@ mod tests {
         assert!(!changed);
         assert_eq!(repaired.endpoint_id, endpoint_id.to_string());
         assert_eq!(repaired.attach_secret, "already-good");
-        assert_eq!(repaired.detach_key, default_detach_key());
-        assert_eq!(repaired.remote_pointer_mode, default_remote_pointer_mode());
-        assert_eq!(repaired.paste_key, default_paste_key());
-        assert_eq!(repaired.copy_file_key, default_copy_file_key());
-        assert_eq!(repaired.up_key, default_up_key());
-        assert_eq!(repaired.down_key, default_down_key());
-        assert_eq!(repaired.left_key, default_left_key());
-        assert_eq!(repaired.right_key, default_right_key());
     }
 
     #[test]
-    fn shortcut_conflicts_are_rejected_when_matching_can_overlap() {
-        let endpoint_id = sample_endpoint_id();
-        let state = PersistedHostState {
-            schema_version: 1,
-            endpoint_id: endpoint_id.to_string(),
-            attach_secret: "secret".to_string(),
-            detach_key: "ctrl+alt+cmd+l".to_string(),
-            remote_pointer_mode: default_remote_pointer_mode(),
-            paste_key: "ctrl+alt+cmd+p".to_string(),
-            copy_file_key: "ctrl+alt+cmd+y".to_string(),
-            up_key: "ctrl+alt+cmd+up".to_string(),
-            down_key: "ctrl+alt+cmd+down".to_string(),
-            left_key: "ctrl+alt+cmd+right".to_string(),
-            right_key: "ctrl+alt+cmd+right".to_string(),
-        };
-
-        let err = state.parse_chords().expect_err("conflict should fail");
-        assert!(err.to_string().contains("left_key and right_key"));
-    }
-
-    #[test]
-    fn current_state_round_trips_with_all_shortcuts() {
-        let endpoint_id = sample_endpoint_id();
-        let state = PersistedHostState {
-            schema_version: 1,
-            endpoint_id: endpoint_id.to_string(),
-            attach_secret: "secret".to_string(),
-            detach_key: default_detach_key(),
-            remote_pointer_mode: default_remote_pointer_mode(),
-            paste_key: default_paste_key(),
-            copy_file_key: default_copy_file_key(),
-            up_key: default_up_key(),
-            down_key: default_down_key(),
-            left_key: default_left_key(),
-            right_key: default_right_key(),
-        };
-        let encoded = serde_json::to_vec(&state).expect("serialize current state");
-        let decoded: PersistedHostState =
-            serde_json::from_slice(&encoded).expect("deserialize current state");
-        assert_eq!(decoded.detach_key, default_detach_key());
-        assert_eq!(decoded.up_key, default_up_key());
-        assert_eq!(decoded.down_key, default_down_key());
-        assert_eq!(decoded.left_key, default_left_key());
-        assert_eq!(decoded.right_key, default_right_key());
-    }
-
-    #[test]
-    fn state_without_shortcut_fields_is_rejected() {
+    fn host_state_ignores_legacy_extra_fields() {
         let raw = serde_json::json!({
             "schema_version": 1,
             "endpoint_id": "endpoint",
             "attach_secret": "secret",
-            "remote_pointer_mode": "edge_to_edge"
+            "detach_key": "ctrl+alt+cmd+u",
+            "remote_pointer_mode": "confine"
         });
-        assert!(serde_json::from_value::<PersistedHostState>(raw).is_err());
+        let decoded: PersistedHostState =
+            serde_json::from_value(raw).expect("decode state ignoring legacy fields");
+        assert_eq!(decoded.endpoint_id, "endpoint");
+        assert_eq!(decoded.attach_secret, "secret");
+    }
+
+    #[test]
+    fn shortcut_conflicts_are_rejected_when_matching_can_overlap() {
+        let host = HostConfig {
+            detach_key: "ctrl+alt+cmd+l".to_string(),
+            left_key: "ctrl+alt+cmd+right".to_string(),
+            right_key: "ctrl+alt+cmd+right".to_string(),
+            ..HostConfig::default()
+        };
+
+        let err = host.parse_chords().expect_err("conflict should fail");
+        assert!(err.to_string().contains("left_key and right_key"));
+    }
+
+    #[test]
+    fn config_json_defaults_and_round_trips_minimal_file() {
+        let base = std::env::temp_dir().join(format!(
+            "meow-test-config-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&base).expect("create config test dir");
+        let path = base.join("config.json");
+
+        assert_eq!(
+            load_config_at(&path).expect("missing config uses defaults"),
+            AppConfig::default()
+        );
+
+        fs::write(
+            &path,
+            serde_json::json!({
+                "relay": {
+                    "url": "https://relay.example.com",
+                    "token": "secret-tok"
+                },
+                "host": {
+                    "pointer_mode": "confine"
+                }
+            })
+            .to_string(),
+        )
+        .expect("write minimal config");
+
+        let loaded = load_config_at(&path).expect("load minimal config");
+        assert_eq!(
+            loaded.relay.url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(loaded.relay.token.as_deref(), Some("secret-tok"));
+        assert_eq!(loaded.host.pointer_mode, RemotePointerMode::Confine);
+        assert_eq!(loaded.host.edge_zone_px, DEFAULT_EDGE_ZONE_PX);
+        assert_eq!(loaded.host.detach_key, default_detach_key());
+        assert_eq!(loaded.attach.side, Side::Right);
+        assert_eq!(
+            loaded.attach.input_overlay_position,
+            OverlayPosition::TopRight
+        );
+
+        write_config_file(&path, &loaded).expect("write config atomically");
+        let reloaded = load_config_at(&path).expect("reload config");
+        assert_eq!(reloaded, loaded);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path)
+                .expect("stat config")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        fs::remove_dir_all(base).expect("remove config test dir");
+    }
+
+    #[test]
+    fn config_rejects_out_of_range_edge_settings() {
+        let base = std::env::temp_dir().join(format!(
+            "meow-test-config-bad-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&base).expect("create config test dir");
+        let path = base.join("config.json");
+
+        fs::write(&path, r#"{"host":{"edge_zone_px":0}}"#).expect("write invalid edge zone");
+        assert!(load_config_at(&path).is_err());
+
+        fs::write(&path, r#"{"host":{"edge_dwell_ms":10001}}"#).expect("write invalid dwell");
+        assert!(load_config_at(&path).is_err());
+
+        fs::remove_dir_all(base).expect("remove config test dir");
     }
 
     #[cfg(unix)]

@@ -209,30 +209,69 @@ meow attach <host-id> <secret> --side right --input-overlay
 Use `--input-overlay-position top-left|top-right|bottom-left|bottom-right` and
 `--input-overlay-idle-ms <milliseconds>` to configure its position and idle timeout.
 
+## Configuration (`config.json`)
+
+User settings for both the CLI and `Meow.app` live in a single shared config file under `$MEOW_STATE_DIR` (default `~/.local/share/meow/config.json`, written with `0600` permissions on Unix). Every section and field is optional and defaults to the values shown below:
+
+```json
+{
+  "relay": {
+    "url": "https://relay.example.com",
+    "token": "your-secret-token"
+  },
+  "host": {
+    "edge_zone_px": 12,
+    "edge_dwell_ms": 150,
+    "pointer_mode": "edge_to_edge",
+    "detach_key": "ctrl+alt+cmd+u",
+    "paste_key": "ctrl+alt+cmd+p",
+    "copy_file_key": "ctrl+alt+cmd+y",
+    "up_key": "ctrl+alt+cmd+k",
+    "down_key": "ctrl+alt+cmd+j",
+    "left_key": "ctrl+alt+cmd+h",
+    "right_key": "ctrl+alt+cmd+l"
+  },
+  "attach": {
+    "host_id": "",
+    "secret": "",
+    "side": "right",
+    "input_overlay": false,
+    "input_overlay_position": "top-right",
+    "input_overlay_idle_ms": 1500
+  }
+}
+```
+
+Identity and runtime state remain separate in `host.key`, `host_state.json` (`endpoint_id`, `attach_secret`), and `client.id`, so `meow reset-identity` and `meow rotate-secret` never overwrite your settings in `config.json`.
+
 ## Custom iroh Relay
 
-By default, `meow` uses iroh's default public relay servers. If public relays are blocked or unreachable on your network (for example, behind a corporate proxy or firewall), you can point both machines at a self-hosted or organization-approved iroh relay using `--relay-url`:
+By default, `meow` uses iroh's default public relay servers. If public relays are blocked or unreachable on your network (for example, behind a corporate proxy or firewall), configure your custom relay (and optional bearer auth token) in `config.json` or via environment variables:
 
-1. Start the host with your custom relay URL:
+```sh
+# Option 1: shared config.json (~/.local/share/meow/config.json)
+# {
+#   "relay": {
+#     "url": "https://relay.example.com",
+#     "token": "your-secret-token"
+#   }
+# }
 
-   ```sh
-   meow host --relay-url https://relay.example.com
-   ```
+# Option 2: environment variables (override config.json per run)
+MEOW_RELAY_URL=https://relay.example.com MEOW_RELAY_TOKEN=your-secret-token meow host
+MEOW_RELAY_URL=https://relay.example.com MEOW_RELAY_TOKEN=your-secret-token meow attach <host-id> <secret> --side right
+```
 
-   `meow host` prints a matching `meow attach ... --relay-url https://relay.example.com` command, and `meow status` displays the active `relay:` URL.
-
-2. Start attach on the remote machine with the same relay URL:
-
-   ```sh
-   meow attach <host-id> <secret> --side right --relay-url https://relay.example.com
-   ```
-
-In `Meow.app`, enter the same URL in **Custom Relay URL** under **Host Setup** on the host Mac and under **Attach Connection** on the remote Mac (or copy the generated `meow attach` command from Host Setup and paste it on the remote Mac to fill in the Host ID, secret, side, and relay URL automatically). Leave the field blank to use iroh's default relays.
+In `Meow.app`, **Custom Relay URL** and **Relay Token** under **Host Setup** and **Attach Connection** read and write the shared `config.json` directly.
 
 Notes:
 
+- **Precedence**: `MEOW_RELAY_URL` / `MEOW_RELAY_TOKEN` override `config.json`. If `MEOW_RELAY_URL` overrides `relay.url` to a different origin without `MEOW_RELAY_TOKEN` set, the token from `config.json` is not sent to the overridden URL.
+- **Empty env values clear the setting**: Setting `MEOW_RELAY_URL=""` clears the relay URL (and drops any token from `config.json`); setting `MEOW_RELAY_TOKEN=""` clears the auth token while keeping the URL.
+- **Token rules**: Requires a relay URL, must contain only printable ASCII characters with no whitespace or control characters (sent as `Authorization: Bearer <token>` on native targets), and is never echoed in errors, logs, IPC status, or copied `meow attach` commands.
+- **Status output**: `meow status` displays the active `relay:` URL (and `(auth token configured)` when a token is active).
 - **Direct connections stay enabled**: Configuring a custom relay only replaces the relay transport. Meow still attempts direct peer-to-peer connections and upgrades to direct when reachable, falling back to your custom relay when direct connections are unavailable.
-- **Host identity is preserved**: Adding, changing, or clearing the relay URL does not modify `host.key` or `host_state.json`, so your Host Endpoint ID and pairing secret stay unchanged.
+- **Host identity is preserved**: Adding, changing, or clearing the relay settings does not modify `host.key` or `host_state.json`, so your Host Endpoint ID and pairing secret stay unchanged.
 - **Host discovery still uses `dns.iroh.link`**: A custom relay does **not** replace `dns.iroh.link` for endpoint discovery. Both machines still need access to `dns.iroh.link` so the host can publish its endpoint record and the attach client can resolve the Host Endpoint ID. Support for connecting without public discovery is planned as a separate follow-up.
 - **URL format**: Use the base `https://` (or `http://` for local/internal relays) origin without a path, query string, or credentials (for example, `https://relay.example.com` or `https://relay.example.com:8443`). The hostname is preserved verbatim (no trailing dot is added or removed).
 

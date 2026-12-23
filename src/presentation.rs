@@ -3,32 +3,36 @@ use crate::{
     model::Side,
 };
 
-pub(crate) fn format_attach_command(
-    endpoint_id: &str,
-    secret: &str,
-    side: Side,
-    relay_url: Option<&str>,
-) -> String {
-    match relay_url.map(str::trim).filter(|url| !url.is_empty()) {
-        Some(relay_url) => {
-            format!("meow attach {endpoint_id} {secret} --side {side} --relay-url {relay_url}")
-        }
-        None => format!("meow attach {endpoint_id} {secret} --side {side}"),
-    }
+pub(crate) fn format_attach_command(endpoint_id: &str, secret: &str, side: Side) -> String {
+    format!("meow attach {endpoint_id} {secret} --side {side}")
 }
 
-pub(crate) fn print_host_ready(endpoint_id: &str, secret: &str, relay_url: Option<&str>) {
+pub(crate) fn print_host_ready(
+    endpoint_id: &str,
+    secret: &str,
+    relay_url: Option<&str>,
+    relay_auth_enabled: bool,
+) {
     println!("Host endpoint id: {endpoint_id}");
     println!("Session secret: {secret}");
     if let Some(relay_url) = relay_url {
-        println!("Custom relay: {relay_url}");
+        if relay_auth_enabled {
+            println!("Custom relay: {relay_url} (auth token configured)");
+        } else {
+            println!("Custom relay: {relay_url}");
+        }
     }
     println!();
     println!("On remote machine, run:");
     println!(
         "  {}",
-        format_attach_command(endpoint_id, secret, Side::Right, relay_url)
+        format_attach_command(endpoint_id, secret, Side::Right)
     );
+    if relay_url.is_some() {
+        println!(
+            "Note: configure the same relay in config.json (or via MEOW_RELAY_URL / MEOW_RELAY_TOKEN) on the remote machine."
+        );
+    }
     println!();
     println!("Use meow local/right/left/up/down to switch target.");
 }
@@ -49,7 +53,11 @@ pub(crate) fn print_status_response(message: &str, status: Option<&StatusPayload
     if let Some(status) = status {
         println!("endpoint: {}", status.endpoint_id);
         if let Some(relay_url) = status.relay_url.as_deref() {
-            println!("relay: {relay_url}");
+            if status.relay_auth_enabled {
+                println!("relay: {relay_url} (auth token configured)");
+            } else {
+                println!("relay: {relay_url}");
+            }
         }
         println!("active: {}", status.active);
         println!("pointer_mode: {}", status.pointer_mode);
@@ -106,19 +114,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_attach_command_handles_default_and_custom_relay() {
+    fn format_attach_command_is_clean() {
         assert_eq!(
-            format_attach_command("host-id", "secret-val", Side::Right, None),
+            format_attach_command("host-id", "secret-val", Side::Right),
             "meow attach host-id secret-val --side right"
         );
         assert_eq!(
-            format_attach_command(
-                "host-id",
-                "secret-val",
-                Side::Left,
-                Some("https://relay.example.com"),
-            ),
-            "meow attach host-id secret-val --side left --relay-url https://relay.example.com"
+            format_attach_command("host-id", "secret-val", Side::Left),
+            "meow attach host-id secret-val --side left"
         );
     }
 }
